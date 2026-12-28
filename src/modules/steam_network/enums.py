@@ -1,27 +1,19 @@
-from typing import Optional, Dict, Tuple, TypeVar, Union
+from typing import Optional, Dict
 import enum
 
-import yarl
 import urllib.parse
 
 import os
 import pathlib
 
-import logging
+from .protocol.messages.steammessages_auth_pb2 import EAuthSessionGuardType  # pyright: ignore[reportAttributeAccessIssue]
 
-from .protocol.messages.steammessages_auth_pb2 import CAuthentication_AllowedConfirmation, EAuthSessionGuardType  # pyright: ignore[reportAttributeAccessIssue]
-from pprint import pformat
-
-from google.protobuf.internal.enum_type_wrapper import EnumTypeWrapper
 
 #a constant. this is the path to the current directory, as a uri. this typically means adding file:/// to the beginning
-DIRNAME = yarl.URL(pathlib.Path(os.path.dirname(os.path.realpath(__file__))).as_uri())
+DIRNAME = pathlib.Path(os.path.dirname(os.path.realpath(__file__))).as_uri()
 #another constant. the path to "index.html" relative to the current directory.
 WEBPAGE_RELATIVE_PATH = r'/custom_login/index.html'
-
-logger = logging.getLogger(__name__)
-
-MessageType = TypeVar("MessageType")
+SIGNED_IN_PAGE_RELATIVE_PATH = '/custom_login/signed_in.html'
 
 #defines the modes we will send to the 'websocket' queue
 class AuthCall:
@@ -30,6 +22,26 @@ class AuthCall:
     UPDATE_TWO_FACTOR = 'two-factor-update'
     POLL_TWO_FACTOR =   'poll-two-factor'
     TOKEN =              'token'
+    QR_BEGIN =           'qr-begin'
+    QR_POLL =            'qr-poll'
+
+class QrLoginUri:
+    """Addresses at which Galaxy closes the sign-in window and hands over to the plugin."""
+    START =    'qr_start_finished'
+    APPROVED = 'qr_approved_finished'
+    PASSWORD = 'qr_password_finished'
+
+    REGEX = '.*/(' + '|'.join((START, APPROVED, PASSWORD)) + ')$'
+
+class SignedInUri:
+    """The page that sums up a finished sign-in, before the window closes."""
+    END = 'signed_in_finished'
+
+    REGEX = '.*/' + END + '$'
+
+    @staticmethod
+    def start(library: str, saved: str) -> str:
+        return DIRNAME + SIGNED_IN_PAGE_RELATIVE_PATH + "?" + urllib.parse.urlencode({"library": library, "saved": saved})
 
 class DisplayUriHelper(enum.Enum):
     LOGIN = 0
@@ -50,36 +62,12 @@ class DisplayUriHelper(enum.Enum):
             return None
 
 
-    def _add_view(self, args:Dict[str,str]) -> Dict[str, str] :
-        val = self.to_view_string()
-        args["view"] = val if val else "login"
-        return args
-
-    def _get_errored(self, args: Dict[str,str], errored: bool, verbose: bool = False) -> Dict[str, str]:
-        if (errored):
-            args["errored"] = "true"
-        elif (verbose):
-            args["errored"] = "false"
-        return args
-
     def GetStartUri(self, errored : bool = False, **kwargs:str) -> str:
-        #imho this is the most intuitive way of getting the start url. it's not the most "Pythonic" of means, but it is infinitely more readable.
+        args : Dict[str, str] = {"view": self.to_view_string() or "login"}
+        if errored:
+            args["errored"] = "true"
+        return DIRNAME + WEBPAGE_RELATIVE_PATH + "?" + urllib.parse.urlencode({**kwargs, **args})
 
-        #url params go into a dict. urllib.urlencode will autmatically convert a dict to a string of properly concatenated url params ('&'). 
-        #it also escapes any characters that HTTP does not like, which is why we aren't doing it manually. 
-        args : Dict[str, str] = {}
-        #the path to index.html, with a question and a placeholder for all the url parameters. 
-        result : str = str(DIRNAME) + WEBPAGE_RELATIVE_PATH + "?"
-        args = self._add_view(args)
-        args = self._get_errored(args, errored, False)
-
-        for key, value in kwargs.items():
-            if (key not in args):
-                args[key] = value
-
-        #now, convert the dict of url params to a string. replace the placeholder with this string. return the result. 
-        return result + urllib.parse.urlencode(args)
-    
     def EndUri(self) -> str:
          if (self == self.TWO_FACTOR_MAIL):
              return 'two_factor_mail_finished'
@@ -91,7 +79,9 @@ class DisplayUriHelper(enum.Enum):
              return 'login_finished'
 
     def GetEndUriRegex(self):
-        if (self != self.TWO_FACTOR_CONFIRM):
+        if (self == self.LOGIN):
+            return ".*(" + self.EndUri() + "|" + QrLoginUri.START + ").*"
+        elif (self != self.TWO_FACTOR_CONFIRM):
             return ".*" + self.EndUri() + ".*"
         else:
             return ".*(" + self.EndUri() + "|" + self.TWO_FACTOR_MAIL.EndUri() + "|" + self.TWO_FACTOR_MOBILE.EndUri() + ").*"
@@ -116,38 +106,13 @@ class TwoFactorMethod(enum.IntEnum):
     #EmailConfirm = 5 #Does not exist? Likely something Steam thought about implementing and decided not to. if that changes, we can support it. 
     
 
-def to_TwoFactorMethod(auth_enum : Union[CAuthentication_AllowedConfirmation, EnumTypeWrapper]) -> TwoFactorMethod:
-    if (isinstance(auth_enum, CAuthentication_AllowedConfirmation)):
-        auth_enum = auth_enum.confirmation_type
-    ret_val, _ = _to_TwoFactorMethod(auth_enum, None)
-    return ret_val
-    
-def _to_TwoFactorMethod(auth_enum: EnumTypeWrapper, msg: MessageType) -> Tuple[TwoFactorMethod, MessageType]:
-    if (auth_enum == EAuthSessionGuardType.k_EAuthSessionGuardType_None):
-        return (TwoFactorMethod.Nothing, msg)
-    elif (auth_enum == EAuthSessionGuardType.k_EAuthSessionGuardType_EmailCode):
-        return (TwoFactorMethod.EmailCode, msg)
-    elif (auth_enum == EAuthSessionGuardType.k_EAuthSessionGuardType_DeviceCode):
-        return (TwoFactorMethod.PhoneCode, msg)
-    elif (auth_enum == EAuthSessionGuardType.k_EAuthSessionGuardType_DeviceConfirmation):
-        return (TwoFactorMethod.PhoneConfirm, msg)
-    else: #if (k_EAuthSessionGuardType_Unknown, k_EAuthSessionGuardType_LegacyMachineAuth, k_EAuthSessionGuardType_MachineToken, k_EAuthSessionGuardType_EmailConfirmation, or an invalid number
-        return (TwoFactorMethod.Unknown, msg)
-
-def to_TwoFactorWithMessage(allowed_confirmation : CAuthentication_AllowedConfirmation) -> Tuple[TwoFactorMethod, str]:
-    return _to_TwoFactorMethod(allowed_confirmation.confirmation_type, allowed_confirmation.associated_message)
-
-def to_EAuthSessionGuardType(actionRequired : TwoFactorMethod) -> EAuthSessionGuardType:
-    if (actionRequired == TwoFactorMethod.Nothing):
-        return EAuthSessionGuardType.k_EAuthSessionGuardType_None
-    elif (actionRequired == TwoFactorMethod.EmailCode):
-        return EAuthSessionGuardType.k_EAuthSessionGuardType_EmailCode
-    elif (actionRequired == TwoFactorMethod.PhoneCode):
-        return EAuthSessionGuardType.k_EAuthSessionGuardType_DeviceCode
-    elif (actionRequired == TwoFactorMethod.PhoneConfirm):
-        return EAuthSessionGuardType.k_EAuthSessionGuardType_DeviceConfirmation
-    else: #if TwoFactorMethod.InvalidAuthData or an invalid number
-        return EAuthSessionGuardType.k_EAuthSessionGuardType_Unknown
+#Steam's names for the ways to confirm a login. Those that aren't listed count as unknown.
+GUARD_TYPES = {
+    TwoFactorMethod.Nothing: EAuthSessionGuardType.k_EAuthSessionGuardType_None,
+    TwoFactorMethod.EmailCode: EAuthSessionGuardType.k_EAuthSessionGuardType_EmailCode,
+    TwoFactorMethod.PhoneCode: EAuthSessionGuardType.k_EAuthSessionGuardType_DeviceCode,
+    TwoFactorMethod.PhoneConfirm: EAuthSessionGuardType.k_EAuthSessionGuardType_DeviceConfirmation,
+}
 
 def to_helpful_string(method:TwoFactorMethod) -> str:
     if (method == TwoFactorMethod.Nothing):
@@ -168,14 +133,3 @@ def to_UserAction(method: TwoFactorMethod) -> UserActionRequired:
         return UserActionRequired.TwoFactorRequired
     else: #if TwoFactorMethod.InvalidAuthData or an invalid number
         return UserActionRequired.InvalidAuthData
-
-#may be used in the future to help display additional errors on the HTML page. for now they are unused and therefore commented out. 
-#class DisplayErrors(enum):
-#    """Enumeration to help us display errors in our custom webpage. 
-#    Each name is associated with an error url parameter.
-#    """
-#    INVALID_USER                = "inv-user"
-#    PASSWORD_INCORRECT          = "bad-pass"
-#    STEAM_GUARD_EXPIRED         = "2fa-expired"
-#    STEAM_GUARD_INCORRECT       = "2fa-incorrect"
-#    MOBILE_CONFIRM_NOT_COMPLETE = "2fa-not-confirmed"

@@ -1,15 +1,18 @@
 import asyncio
+import hashlib
 import logging
 import ssl
-from contextlib import suppress
-from typing import Callable, List, Any, Dict, Union, cast, Optional
+import webbrowser
+from typing import Callable, List, Any, Dict, Union, Optional
 from urllib import parse
-from pprint import pformat
 
 from asyncio import Task
 
+from galaxy.api.jsonrpc import ApplicationError
 from galaxy.api.errors import (
+    AccessDenied,
     AuthenticationRequired,
+    InvalidCredentials,
     UnknownBackendResponse,
     UnknownError,
     BackendTimeout,
@@ -31,12 +34,17 @@ from galaxy.api.types import (
 )
 
 from backend_interface import BackendInterface
+from client import CANONICAL_APP_ID_ALIASES, normalize_app_id
 from http_client import HttpClient
+from settings import Settings, save_import_demos
+from status import StatusReporter, found_text
 from persistent_cache_state import PersistentCacheState
+from steam_network import secure_credential_storage
 from steam_network.authentication_cache import AuthenticationCache
 from steam_network.friends_cache import FriendsCache
 from steam_network.games_cache import GamesCache
 from steam_network.local_machine_cache import LocalMachineCache
+from steam_network.qr_login import QrLoginPage
 from steam_network.presence import presence_from_user_info
 from steam_network.protocol.steam_types import ProtoUserInfo  # Imported for user presence updates.
 from steam_network.stats_cache import StatsCache
@@ -53,14 +61,20 @@ from steam_network.w3_hack import (
     does_witcher_3_dlcs_set_resolve_to_GOTY
 )
 
-from steam_network.utils import next_step_response_simple
-from steam_network.enums import UserActionRequired, AuthCall, DisplayUriHelper, TwoFactorMethod
+from steam_network.utils import next_step_response_simple, next_step_response
+from steam_network.enums import UserActionRequired, AuthCall, DisplayUriHelper, QrLoginUri, SignedInUri, TwoFactorMethod
 
 logger = logging.getLogger(__name__)
 
 
 GAME_CACHE_IS_READY_TIMEOUT = 90
-USER_INFO_CACHE_INITIALIZED_TIMEOUT = 30
+GAME_TIMES_TIMEOUT = 60
+SIGNED_IN_PAGE_TIMEOUT = 5 # how long the sign-in window waits to know the number of games
+UNINTERESTING_TYPES = ("tool", "music", "video") # only counted in the log
+AUTH_STEP_TIMEOUT = 60
+QR_LOGIN_TIMEOUT = 10 * 60
+QR_MIN_POLL_INTERVAL = 1
+QR_PAGE_LINGER = 5 # lets the browser tab show that the login worked
 
 GAME_DOES_NOT_SUPPORT_LAST_PLAYED_VALUE = 86400
 STEAMCOMMUNITY_PROFILE_BASE_URL = "https://steamcommunity.com/profiles/"
@@ -69,28 +83,16 @@ NO_AVATAR_SET = "0000000000000000000000000000000000000000"
 DEFAULT_AVATAR_HASH = "fef49e7fa7e1997310d705b2a6158ff8dc1cdfeb"
 
 
-CANONICAL_APP_ID_ALIASES = {
-    "12230": "12100",  # Grand Theft Auto III
-    "12240": "12110",  # Grand Theft Auto: Vice City
-    "12250": "12120",  # Grand Theft Auto: San Andreas
-}
-
-
-def normalize_app_id(app_id: Union[str, int]) -> str:
-    value = str(app_id)
-    return CANONICAL_APP_ID_ALIASES.get(value, value)
-
-
-def avatar_url_from_avatar_hash(a_hash: str):
-    if a_hash == NO_AVATAR_SET:
-        a_hash = DEFAULT_AVATAR_HASH
-    return AVATAR_URL_TEMPLATE.format(a_hash[0:2], a_hash)
-
-
 class SteamNetworkBackend(BackendInterface):
     def __init__(self, http_client: HttpClient, ssl_context: ssl.SSLContext,
                  persistent_storage_state: PersistentCacheState, persistent_cache: Dict[str, Any], update_user_presence: Callable[[str, UserPresence], None],
-                 store_credentials: Callable[[Dict[str, Any]], None], add_game: Callable[[Game], None]):
+                 store_credentials: Callable[[Dict[str, Any]], None], add_game: Callable[[Game], None],
+                 lost_authentication: Callable[[], None], settings: Settings = Settings(),
+                 status: Optional[StatusReporter] = None):
+
+        self._settings : Settings = settings
+        self._status : StatusReporter = status if status is not None else StatusReporter()
+        self._achievement_counts : Optional[tuple[int, int]] = None # games, and those without an answer
 
         self._add_game : Callable[[Game], None] = add_game
         self._persistent_cache : Dict[str, Any] = persistent_cache
@@ -98,12 +100,9 @@ class SteamNetworkBackend(BackendInterface):
 
         self._store_credentials : Callable[[Dict[str, Any]], None] = store_credentials
         self._authentication_cache : AuthenticationCache = AuthenticationCache()
-        self._user_info_cache : UserInfoCache = UserInfoCache(
-            cached_key_getter=self._get_cached_credential_key,
-            cached_key_setter=self._set_cached_credential_key,
-        )
+        self._user_info_cache : UserInfoCache = UserInfoCache()
 
-        self._games_cache : GamesCache = GamesCache()
+        self._games_cache : GamesCache = GamesCache(settings.import_demos)
         self._translations_cache: Dict[int, Optional[Any]] = dict()
         self._stats_cache :StatsCache = StatsCache()
         self._times_cache : TimesCache = TimesCache()
@@ -116,6 +115,10 @@ class SteamNetworkBackend(BackendInterface):
             )
 
         self._friends_cache.updated_handler = user_presence_update_handler
+
+        def login_refused():
+            self._status.login_refused()
+            lost_authentication()
 
         local_machine_cache : LocalMachineCache = LocalMachineCache(self._persistent_cache, self._persistent_storage_state)
 
@@ -131,41 +134,42 @@ class SteamNetworkBackend(BackendInterface):
             self._authentication_cache,
             self._user_info_cache,
             local_machine_cache,
+            login_refused,
+            self._status.connection_lost,
+            self._status.connection_restored,
         )
+        self._steam_run_task : Optional[Task[None]] = None
+        self._qr_login_task : Optional[Task[None]] = None
+        self._qr_login_page : Optional[QrLoginPage] = None
 
         self._update_owned_games_task : Task[None] = asyncio.create_task(asyncio.sleep(0))
         self._owned_games_parsed : bool = False
-        self._dlc_ids_by_parent: Dict[str, List[str]] = {}
+        self._achievements_owner : Optional[str] = None
 
-        self._load_persistent_cache()
-
-    def _load_persistent_cache(self):
         if "games" in self._persistent_cache:
             self._games_cache.loads(self._persistent_cache["games"])
+        # Versions up to 2.1.12 kept the key of the encrypted login here, right next to the login.
+        if self._persistent_cache.pop("credential_encryption_key_v3", None) is not None:
+            self._persistent_storage_state.modified = True
 
-    # Key used to persist the credential-encryption key (see UserInfoCache /
-    # SecureCredentialStorage.resolve_key_v3) across plugin restarts, so it
-    # doesn't need to be re-derived from volatile system state every time.
-    _CREDENTIAL_KEY_CACHE_KEY = "credential_encryption_key_v3"
-
-    def _get_cached_credential_key(self) -> Optional[str]:
-        return self._persistent_cache.get(self._CREDENTIAL_KEY_CACHE_KEY)
-
-    def _set_cached_credential_key(self, key_b64: str):
-        self._persistent_cache[self._CREDENTIAL_KEY_CACHE_KEY] = key_b64
-        self._persistent_storage_state.modified = True
+    def _save_games_cache(self):
+        dump = self._games_cache.dump()
+        if self._persistent_cache.get("games") != dump:
+            self._persistent_cache["games"] = dump
+            self._persistent_storage_state.modified = True
 
     async def shutdown(self):
+        await self._stop_qr_login()
         await self._websocket_client.close()
         await self._websocket_client.wait_closed()
 
         await self._cancel_task(self._update_owned_games_task)
-        await self._cancel_task(self._steam_run_task)
+        if self._steam_run_task is not None:
+            await self._cancel_task(self._steam_run_task)
 
     async def _cancel_task(self, task):
-        with suppress(asyncio.CancelledError):
-            task.cancel()
-            await task
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     # periodic tasks
 
@@ -174,14 +178,14 @@ class SteamNetworkBackend(BackendInterface):
         if not new_games:
             return
 
-        self._persistent_cache["games"] = self._games_cache.dump()
-        self._persistent_storage_state.modified = True
+        self._save_games_cache()
+        self._status.games_added({normalize_app_id(game.appid) for game in new_games})
 
         for i, game in enumerate(new_games):
             self._add_game(
                 Game(
-                    game.appid,
-                    game.title,
+                    normalize_app_id(game.appid),
+                    get_display_title(normalize_app_id(game.appid), game.title),
                     [],
                     license_info=LicenseInfo(LicenseType.SinglePurchase),
                 )
@@ -194,19 +198,18 @@ class SteamNetworkBackend(BackendInterface):
             self._update_owned_games_task = asyncio.create_task(self._update_owned_games())
 
         if self._user_info_cache.changed:
-            self._store_credentials(self._user_info_cache.to_dict())
+            credentials = self._user_info_cache.to_dict()
+            if credentials:
+                self._store_credentials(credentials)
 
     # authentication
 
-    async def _get_websocket_auth_step(self) -> UserActionRequired:
+    async def _request_auth(self, mode: str, **params) -> UserActionRequired:
         try:
-            result = await asyncio.wait_for(
-                self._websocket_client.communication_queues["plugin"].get(), 60
-            )
-            logger.info("plugin received: " + pformat(result))
-            return result["auth_result"]
-        except asyncio.TimeoutError:
+            result = await self._websocket_client.request_auth(mode, AUTH_STEP_TIMEOUT, **params)
+        except TimeoutError:
             raise BackendTimeout()
+        return result
 
     def _get_mobile_confirm_kwargs(self, allowed_methods: List[tuple[TwoFactorMethod, str]]):
         fallbackData = {}
@@ -222,47 +225,81 @@ class SteamNetworkBackend(BackendInterface):
 
         return fallbackData
 
+    def _login_page(self, errored: bool = False, **kwargs: str) -> NextStep:
+        import_demos = "yes" if self._games_cache.import_demos else "no"
+        return next_step_response_simple(DisplayUriHelper.LOGIN, errored, import_demos=import_demos, **kwargs)
+
     async def pass_login_credentials(self, step, credentials: Dict[str, str], cookies):
         end_uri = credentials["end_uri"]
+        if end_uri.endswith("/" + SignedInUri.END):
+            return self._authentication_from_cache()
+        result = await self._handle_login_step(end_uri, credentials)
+        if not isinstance(result, Authentication):
+            return result
 
-        if (DisplayUriHelper.LOGIN.EndUri() in end_uri):
-            return await self._handle_login_finished(credentials)
-        elif (DisplayUriHelper.TWO_FACTOR_MAIL.EndUri() in end_uri):
-            return await self._handle_steam_guard(credentials, TwoFactorMethod.EmailCode, DisplayUriHelper.TWO_FACTOR_MAIL)
-        elif (DisplayUriHelper.TWO_FACTOR_MOBILE.EndUri() in end_uri):
-            return await self._handle_steam_guard(credentials, TwoFactorMethod.PhoneCode, DisplayUriHelper.TWO_FACTOR_MOBILE)
-        elif (DisplayUriHelper.TWO_FACTOR_CONFIRM.EndUri() in end_uri):
-            allowed_methods = self._authentication_cache.two_factor_allowed_methods
-            fallback_data = self._get_mobile_confirm_kwargs(allowed_methods)
+        # Sum up the sign-in. Galaxy only learns about it when the window moves on, which it does by itself.
+        self._status.signed_in(with_saved_login=False)
+        await self._games_cache.wait_ready(SIGNED_IN_PAGE_TIMEOUT)
+        library = "Your library is still loading."
+        if self._games_cache.ready:
+            try:
+                games = self._collect_owned_games()
+                library = found_text(len(games), self._count_skipped_apps(games))
+                self._status.summary_shown()
+            except (KeyError, ValueError):
+                logger.exception("Cannot count the games") # not worth failing the sign-in
+        saved = ""
+        if secure_credential_storage.is_supported():
+            saved = f"Your login is saved on this computer, protected by {secure_credential_storage.PROTECTION}."
+        return next_step_response(SignedInUri.start(library, saved), SignedInUri.REGEX)
 
-            return await self._handle_steam_guard_check(DisplayUriHelper.TWO_FACTOR_CONFIRM, True, **fallback_data)  # Return to the confirmation step.
-        else:
-            logger.warning("Unexpected state in pass_login_credentials")
-            raise UnknownBackendResponse()
+    async def _handle_login_step(self, end_uri: str, credentials: Dict[str, str]) -> Union[NextStep, Authentication]:
+        params = parse.parse_qs(parse.urlsplit(end_uri).query)
 
-    @staticmethod
-    def sanitize_string(data : str) -> str:
-        """Remove any characters steam silently strips, then trims it down to their max length.
+        # The tickbox on the first sign-in page. The pages after it don't send one.
+        import_demos = {"yes": True, "no": False}.get(params.get("import_demos", [""])[0], self._games_cache.import_demos)
+        if import_demos != self._games_cache.import_demos:
+            self._games_cache.import_demos = import_demos # applies now, even if it can't be saved
+            self._settings = self._settings._replace(import_demos=import_demos)
+            save_import_demos(self._settings)
 
-        Steam appears to ignore all characters that it cannot handle, and trim it down to 64 legal characters.
-        For whatever reason, they don't enforce this, they just silently ignore anything bad. This is our attempt to copy that behavior.
-        """
-        return (''.join([i if ord(i) < 128 else '' for i in data]))[:64]
+        if self._steam_run_task is None or self._steam_run_task.done():
+            await self._start_session() # an earlier attempt ended it
 
-    async def _handle_login_finished(self, credentials: Dict[str, str]) -> Union[NextStep, Authentication]:
-        parsed_url = parse.urlsplit(credentials["end_uri"])
-        params = parse.parse_qs(parsed_url.query)
-        if ("password" not in params or "username" not in params):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True)
-        user = params["username"][0]
-        pws = self.sanitize_string(params["password"][0])
-
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.RSA_AND_LOGIN, 'username' : user, 'password' : pws })
-        result = await self._get_websocket_auth_step()
-        if (result == UserActionRequired.NoActionConfirmLogin):
-            # This response still requires confirmation, so continue with the confirmation flow.
-            return await self._handle_steam_guard_none()
-        elif (result == UserActionRequired.TwoFactorRequired):
+        if parse.urlsplit(end_uri).path.endswith("/" + QrLoginUri.START):
+            # Show a QR code in the user's web browser, while Galaxy's window waits for the approval.
+            await self._stop_qr_login()
+            page = QrLoginPage()
+            try:
+                await page.start()
+            except OSError:
+                logger.exception("Cannot show the QR code")
+                return self._login_page()
+            self._qr_login_page = page
+            self._qr_login_task = asyncio.create_task(self._run_qr_login(page))
+            return next_step_response(page.window_url, QrLoginUri.REGEX)
+        elif end_uri.endswith("/" + QrLoginUri.PASSWORD):
+            await self._stop_qr_login()
+            return self._login_page()
+        elif end_uri.endswith("/" + QrLoginUri.APPROVED):
+            if not self._user_info_cache.is_initialized():
+                await self._stop_qr_login()
+                return self._login_page()
+            authentication = await self._finish_auth_process()
+            if self._qr_login_page is not None:
+                asyncio.get_running_loop().call_later(QR_PAGE_LINGER, self._qr_login_page.close)
+            return authentication
+        elif (DisplayUriHelper.LOGIN.EndUri() in end_uri):
+            if ("password" not in params or "username" not in params):
+                return self._login_page(True)
+            # Steam silently ignores everything but ASCII in passwords, and all after 64 characters. So do the same.
+            password = params["password"][0].encode("ascii", "ignore").decode()[:64]
+            result = await self._request_auth(AuthCall.RSA_AND_LOGIN, username=params["username"][0], password=password)
+            if (result == UserActionRequired.NoActionConfirmLogin):
+                # This response still requires confirmation, so continue with the confirmation flow.
+                return await self._handle_steam_guard_none()
+            elif (result != UserActionRequired.TwoFactorRequired):
+                return self._login_page(True)
             allowed_methods = self._authentication_cache.two_factor_allowed_methods
             if not allowed_methods:
                 raise UnknownBackendResponse()
@@ -278,8 +315,18 @@ class SteamNetworkBackend(BackendInterface):
                 return next_step_response_simple(DisplayUriHelper.TWO_FACTOR_CONFIRM, False, message=msg, **fallback_data)
             else:
                 raise UnknownBackendResponse()
+        elif (DisplayUriHelper.TWO_FACTOR_MAIL.EndUri() in end_uri):
+            return await self._handle_steam_guard(credentials, TwoFactorMethod.EmailCode, DisplayUriHelper.TWO_FACTOR_MAIL)
+        elif (DisplayUriHelper.TWO_FACTOR_MOBILE.EndUri() in end_uri):
+            return await self._handle_steam_guard(credentials, TwoFactorMethod.PhoneCode, DisplayUriHelper.TWO_FACTOR_MOBILE)
+        elif (DisplayUriHelper.TWO_FACTOR_CONFIRM.EndUri() in end_uri):
+            allowed_methods = self._authentication_cache.two_factor_allowed_methods
+            fallback_data = self._get_mobile_confirm_kwargs(allowed_methods)
+
+            return await self._handle_steam_guard_check(DisplayUriHelper.TWO_FACTOR_CONFIRM, True, **fallback_data)  # Return to the confirmation step.
         else:
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True)
+            logger.warning("Unexpected state in pass_login_credentials")
+            raise UnknownBackendResponse()
 
     async def _handle_steam_guard(self, credentials: Dict[str, str], method: TwoFactorMethod, fallback: DisplayUriHelper) -> Union[NextStep, Authentication]:
         parsed_url: parse.SplitResult = parse.urlsplit(credentials["end_uri"])
@@ -287,12 +334,11 @@ class SteamNetworkBackend(BackendInterface):
         if ("code" not in params):
             return next_step_response_simple(fallback, True)
         code = params["code"][0].strip()
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.UPDATE_TWO_FACTOR, 'two-factor-code' : code, 'two-factor-method' : method })
-        result = await self._get_websocket_auth_step()
+        result = await self._request_auth(AuthCall.UPDATE_TWO_FACTOR, **{'two-factor-code': code, 'two-factor-method': method})
         if (result == UserActionRequired.NoActionConfirmLogin):
             return await self._handle_steam_guard_check(fallback, False)
         elif (result == UserActionRequired.TwoFactorExpired):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True, expired="true")
+            return self._login_page(True, expired="true")
         elif (result == UserActionRequired.InvalidAuthData):
             return next_step_response_simple(fallback, True)
         else:
@@ -321,7 +367,7 @@ class SteamNetworkBackend(BackendInterface):
                 logger.info("Mobile code 2FA failed, likely expired. Could also be wrong code, as steam seems to give the same response.")
             return next_step_response_simple(fallback, True, **kwargs)
         elif (result == UserActionRequired.TwoFactorExpired):
-            return next_step_response_simple(DisplayUriHelper.LOGIN, True, expired="true", **kwargs)
+            return self._login_page(True, expired="true", **kwargs)
         else:
             raise UnknownBackendResponse()
 
@@ -335,10 +381,7 @@ class SteamNetworkBackend(BackendInterface):
         If the poll fails with the Result "Expired", returns UserActionRequired.TwoFactorExpired
         If the poll otherwise fails, it return UserActionRequired.InvalidAuthData
         """
-        await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.POLL_TWO_FACTOR, 'is-confirm' : is_confirm})
-
-        # The poll can return either a completed login or a confirmation step that is still pending.
-        return await self._get_websocket_auth_step()
+        return await self._request_auth(AuthCall.POLL_TWO_FACTOR, **{'is-confirm': is_confirm})
 
     async def _finish_auth_process(self) -> Authentication:
         """ Essentially, call the classic Client.Login and get all the messages back we normally would.
@@ -346,8 +389,7 @@ class SteamNetworkBackend(BackendInterface):
 
         """
         if (self._user_info_cache.is_initialized()):
-            await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.TOKEN})
-            result = await self._get_websocket_auth_step()
+            result = await self._request_auth(AuthCall.TOKEN)
             if (result != UserActionRequired.NoActionRequired):
                 logger.warning("Unexpected Action Required after normal login. Nothing to fall back to")
                 raise UnknownBackendResponse()
@@ -357,36 +399,81 @@ class SteamNetworkBackend(BackendInterface):
             logger.warning("User Info Cache not initialized after normal login. Unexpected")
             raise UnknownBackendResponse()
 
-    async def authenticate(self, stored_credentials=None):
+    async def _start_session(self):
+        if self._steam_run_task is not None:
+            # Galaxy asks again after a lost or failed login. The previous session must not get in the way.
+            await self._cancel_task(self._steam_run_task)
+            await self._websocket_client.disconnect()
         self._steam_run_task = asyncio.create_task(self._websocket_client.run())
-        if stored_credentials is None:
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
-        else:
-            return await self._authenticate_with_stored_credentials(stored_credentials)
 
-    async def _authenticate_with_stored_credentials(self, stored_credentials) -> Union[NextStep, Authentication]:
+    async def _run_qr_login(self, page: QrLoginPage):
+        try:
+            try:
+                opened = await asyncio.get_running_loop().run_in_executor(None, webbrowser.open, page.browser_url)
+            except Exception:
+                logger.exception("Cannot open the web browser")
+                opened = False
+            if not opened:
+                page.browser_did_not_open()
+
+            async with asyncio.timeout(QR_LOGIN_TIMEOUT):
+                while not await self._wait_for_qr_approval(page):
+                    pass # the code expired or was refused, so show a new one
+            page.show_approved()
+        except TimeoutError:
+            page.show_failure("Nobody scanned the code in time.")
+        except ApplicationError as error:
+            logger.warning("QR login failed: %r", error)
+            page.show_failure("Steam didn't answer.")
+        except Exception:
+            logger.exception("QR login failed")
+            page.show_failure("Something went wrong.")
+
+    async def _wait_for_qr_approval(self, page: QrLoginPage) -> bool:
+        await self._request_auth(AuthCall.QR_BEGIN)
+        while True:
+            login = self._websocket_client.qr_login
+            page.show_code(login.challenge_url, login.scanned)
+            await asyncio.sleep(max(login.interval, QR_MIN_POLL_INTERVAL))
+            result = await self._request_auth(AuthCall.QR_POLL)
+            if result == UserActionRequired.NoActionConfirmToken:
+                return True
+            if result == UserActionRequired.TwoFactorExpired:
+                return False
+
+    async def _stop_qr_login(self):
+        if self._qr_login_task is not None:
+            await self._cancel_task(self._qr_login_task)
+            self._qr_login_task = None
+        if self._qr_login_page is not None:
+            self._qr_login_page.close()
+            self._qr_login_page = None
+
+    async def authenticate(self, stored_credentials=None):
+        await self._stop_qr_login()
+        await self._start_session()
+        if stored_credentials is None:
+            return self._login_page()
 
         self._user_info_cache.from_dict(stored_credentials)
-
-        # Save normalized credentials back to Galaxy when the stored format changes.
-        if self._user_info_cache.is_initialized():
-            migrated_creds = self._user_info_cache.to_dict()
-            if migrated_creds != stored_credentials:  # The stored credential format changed.
-                logger.info("Credentials were migrated, saving new format to Galaxy")
-                self._store_credentials(migrated_creds)
-
-        if (self._user_info_cache.is_initialized()):
-            await self._websocket_client.communication_queues["websocket"].put({'mode': AuthCall.TOKEN})
-            result = await self._get_websocket_auth_step()
-            if (result != UserActionRequired.NoActionRequired):
-                logger.info("Unexpected Action Required after token login. " + str(result) + ". Can be caused when credentials expire or are deactivated. Falling back to normal login")
-                self._user_info_cache.Clear()
-                return next_step_response_simple(DisplayUriHelper.LOGIN)
-            else:
-                return self._authentication_from_cache()
-        else:
+        if not self._user_info_cache.is_initialized():
+            self._status.login_unreadable()
             logger.warning("User Info Cache not initialized properly. Falling back to normal login.")
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
+            return self._login_page()
+
+        self._status.login_unlocked(secure_credential_storage.PROTECTION)
+        try:
+            result = await self._request_auth(AuthCall.TOKEN)
+        except (AccessDenied, InvalidCredentials):
+            self._status.login_refused()
+            raise
+        if result != UserActionRequired.NoActionRequired:
+            self._status.login_refused()
+            logger.info("Unexpected Action Required after token login. " + str(result) + ". Can be caused when credentials expire or are deactivated. Falling back to normal login")
+            self._user_info_cache.Clear()
+            return self._login_page()
+        self._status.signed_in(with_saved_login=True)
+        return self._authentication_from_cache()
 
     def _authentication_from_cache(self) -> Authentication:
         steam_id = self._user_info_cache.steam_id
@@ -402,14 +489,39 @@ class SteamNetworkBackend(BackendInterface):
             raise AuthenticationRequired()
 
         await self._games_cache.wait_ready(GAME_CACHE_IS_READY_TIMEOUT)
+        if not self._games_cache.ready:
+            logger.warning("Steam did not send all details in time, importing the games known so far")
         self._games_cache.add_game_lever = True
 
+        try:
+            owned_games = self._collect_owned_games()
+        except (KeyError, ValueError):
+            logger.exception("Cannot parse backend response")
+            raise UnknownBackendResponse()
+        finally:
+            self._owned_games_parsed = True
+
+        self._save_games_cache()
+        self._status.library_imported({game.game_id for game in owned_games}, self._count_skipped_apps(owned_games))
+
+        # Account for the difference between Steam's own list and what Galaxy shows.
+        skipped = self._get_skipped_apps(owned_games)
+        logger.info(
+            "Imported %d games and skipped %s", len(owned_games),
+            ", ".join(f"{len(app_ids)} {type_}" for type_, app_ids in skipped.items()) or "nothing")
+        for type_, app_ids in skipped.items():
+            if type_ not in UNINTERESTING_TYPES:
+                logger.info("Skipped %s: %s", type_, ", ".join(app_ids))
+
+        return owned_games
+
+    def _collect_owned_games(self) -> List[Game]:
         owned_games = []
         seen_app_ids = set()
         owned_witcher_3_dlcs = set()
         dlcs_by_parent: Dict[str, Dict[str, Dlc]] = {}
 
-        async for app in self._games_cache.get_dlcs():
+        for app in self._games_cache.get_dlcs():
             if app.parent is None:
                 continue
             parent_id = normalize_app_id(app.parent)
@@ -420,61 +532,50 @@ class SteamNetworkBackend(BackendInterface):
                 LicenseInfo(LicenseType.SinglePurchase, None),
             )
 
-        self._dlc_ids_by_parent = {
-            parent_id: list(dlcs)
-            for parent_id, dlcs in dlcs_by_parent.items()
-        }
-
-        try:
-            async for app in self._games_cache.get_owned_games():
-                normalized_app_id = normalize_app_id(app.appid)
-                if normalized_app_id in seen_app_ids:
-                    continue
-                seen_app_ids.add(normalized_app_id)
-                owned_games.append(
-                    Game(
-                        normalized_app_id,
-                        get_display_title(normalized_app_id, app.title),
-                        list(dlcs_by_parent.get(normalized_app_id, {}).values()),
-                        LicenseInfo(LicenseType.SinglePurchase, None),
-                    )
+        for app in self._games_cache.get_owned_games():
+            normalized_app_id = normalize_app_id(app.appid)
+            if normalized_app_id in seen_app_ids:
+                continue
+            seen_app_ids.add(normalized_app_id)
+            owned_games.append(
+                Game(
+                    normalized_app_id,
+                    get_display_title(normalized_app_id, app.title),
+                    list(dlcs_by_parent.get(normalized_app_id, {}).values()),
+                    LicenseInfo(LicenseType.SinglePurchase, None),
                 )
-                if normalized_app_id in WITCHER_3_DLCS_APP_IDS:
-                    owned_witcher_3_dlcs.add(normalized_app_id)
+            )
+            if normalized_app_id in WITCHER_3_DLCS_APP_IDS:
+                owned_witcher_3_dlcs.add(normalized_app_id)
 
-            if does_witcher_3_dlcs_set_resolve_to_GOTY(owned_witcher_3_dlcs):
-                owned_games.append(
-                    Game(
-                        WITCHER_3_GOTY_APP_ID,
-                        WITCHER_3_GOTY_TITLE,
-                        [],
-                        LicenseInfo(LicenseType.SinglePurchase, None),
-                    )
+        if does_witcher_3_dlcs_set_resolve_to_GOTY(owned_witcher_3_dlcs):
+            owned_games.append(
+                Game(
+                    WITCHER_3_GOTY_APP_ID,
+                    WITCHER_3_GOTY_TITLE,
+                    [],
+                    LicenseInfo(LicenseType.SinglePurchase, None),
                 )
-
-        except (KeyError, ValueError):
-            logger.exception("Cannot parse backend response")
-            raise UnknownBackendResponse()
-
-        finally:
-            self._owned_games_parsed = True
-
-        self._persistent_cache["games"] = self._games_cache.dump()
-        self._persistent_storage_state.modified = True
+            )
 
         return owned_games
+
+    def _get_skipped_apps(self, owned_games: List[Game]) -> Dict[str, List[str]]:
+        imported = {game.game_id for game in owned_games}
+        imported.update(dlc.dlc_id for game in owned_games for dlc in game.dlcs)
+        imported.update(alias for alias, app_id in CANONICAL_APP_ID_ALIASES.items() if app_id in imported)
+        return self._games_cache.get_skipped_apps(imported)
+
+    def _count_skipped_apps(self, owned_games: List[Game]) -> Dict[str, int]:
+        return {type_: len(app_ids) for type_, app_ids in self._get_skipped_apps(owned_games).items()}
 
     async def get_subscriptions(self) -> List[Subscription]:
         if not self._owned_games_parsed:
             await self._games_cache.wait_ready(90)
-        any_shared_game = False
-        async for _ in self._games_cache.get_shared_games():
-            any_shared_game = True
-            break
         return [
             Subscription(
                 "Steam Family Sharing",
-                any_shared_game,
+                bool(self._games_cache.get_shared_games()),
                 None,
                 SubscriptionDiscovery.AUTOMATIC,
             )
@@ -483,7 +584,7 @@ class SteamNetworkBackend(BackendInterface):
     async def get_subscription_games(self, subscription_name: str, context: Any):
         games = []
         seen_app_ids = set()
-        async for game in self._games_cache.get_shared_games():
+        for game in self._games_cache.get_shared_games():
             normalized_app_id = normalize_app_id(game.appid)
             if normalized_app_id in seen_app_ids:
                 continue
@@ -491,126 +592,88 @@ class SteamNetworkBackend(BackendInterface):
             games.append(SubscriptionGame(game_id=normalized_app_id, game_title=get_display_title(normalized_app_id, game.title)))
         yield games
 
+    async def _wait_for_game_times(self):
+        """Fetch the play times, or join an import that is already running."""
+        if not self._times_cache.import_in_progress:
+            await self._websocket_client.refresh_game_times()
+        await self._times_cache.wait_ready(GAME_TIMES_TIMEOUT)
+        if self._times_cache.import_in_progress:
+            self._times_cache.abort_game_times_import()
+            raise BackendTimeout()
+
     async def prepare_achievements_context(self, game_ids: List[str]) -> Any:
+        """Request the achievements that may have changed. The answers are awaited per game."""
+        self._achievement_counts = None
         if self._user_info_cache.steam_id is None:
             raise AuthenticationRequired()
 
-        requested_games_count = len(game_ids)
-        achievement_game_ids = list(dict.fromkeys(
-            normalize_app_id(game_id)
-            for game_id in game_ids
-        ))
-        for game_id in achievement_game_ids.copy():
-            achievement_game_ids.extend(self._dlc_ids_by_parent.get(game_id, []))
-        achievement_game_ids = list(dict.fromkeys(achievement_game_ids))
-        logger.info(
-            "Preparing achievements context for %d game(s), including %d DLC app(s)",
-            requested_games_count,
-            len(achievement_game_ids) - len(set(map(normalize_app_id, game_ids))),
-        )
+        owner = hashlib.sha256(str(self._user_info_cache.steam_id).encode()).hexdigest()
+        if self._achievements_owner != owner:
+            self._achievements_owner = owner
+            self._stats_cache.loads(self._persistent_cache.get("achievements"), owner)
 
+        # The play times tell which games were played since their achievements were last fetched.
         try:
-            if not self._stats_cache.import_in_progress:
-                await self._websocket_client.refresh_game_stats(achievement_game_ids)
-            else:
-                logger.info(
-                    "Game stats import already in progress (%d game(s) pending)",
-                    self._stats_cache.pending_games_count,
-                )
+            await self._wait_for_game_times()
+            play_times_known = True
+        except BackendTimeout:
+            logger.warning("No play times from Steam, requesting the achievements of all games")
+            play_times_known = False
 
-            await self._stats_cache.wait_ready(
-                10 * 60
-            )  # Do not block later imports if one of the responses never arrives.
+        # DLCs are not queried: Steam keeps their achievements in the main game.
+        games = {}
+        for app_id in map(normalize_app_id, game_ids):
+            times = self._times_cache.get(app_id) or {}
+            play_state = (times.get("last_played"), times.get("time_played"))
+            if not play_times_known or self._stats_cache.needs_import(app_id, play_state):
+                games[app_id] = play_state
 
-            if self._stats_cache.import_in_progress:
-                pending_count = self._stats_cache.pending_games_count
-                logger.warning(
-                    "Achievements import timed out after 600s (%d game(s) pending). "
-                    "Current call will continue with partial data and next import can retry.",
-                    pending_count,
-                )
-                try:
-                    await self._websocket_client.cancel_game_stats_import()
-                finally:
-                    self._stats_cache.abort_game_stats_import()
-            else:
-                logger.info("Finished achievements context prepare")
-        except asyncio.CancelledError:
-            pending_count = self._stats_cache.pending_games_count
-            logger.warning(
-                "Achievements context preparation aborted (%d game(s) still pending)",
-                pending_count,
-            )
-            try:
-                await self._websocket_client.cancel_game_stats_import()
-            finally:
-                self._stats_cache.abort_game_stats_import()
-            raise
+        logger.info("Achievements: %d of %d game(s) may have changed", len(games), len(game_ids))
+        await self._websocket_client.refresh_game_stats(games)
+        self._achievement_counts = (len(game_ids), 0)
 
     async def get_unlocked_achievements(self, game_id: str, context: Any) -> List[Achievement]:
-        logger.info(f"Asked for achievs for {game_id}")
+        app_id = normalize_app_id(game_id)
+        answered = await self._stats_cache.wait_for(app_id)
+        if not answered and self._achievement_counts is not None:
+            games, unanswered = self._achievement_counts
+            self._achievement_counts = (games, unanswered + 1)
+        stored = self._stats_cache.get(app_id)
+        if stored is None:
+            if not answered:
+                raise BackendTimeout()
+            return []
+
         achievements = []
-        seen_achievement_ids = set()
-        seen_achievement_names = set()
-
-        normalized_game_id = normalize_app_id(game_id)
-        game_stats = self._stats_cache.get(normalized_game_id)
-        if self._stats_cache.game_stats_import_failed(normalized_game_id) and not (
-            game_stats is not None and "achievements" in game_stats
-        ):
-            raise BackendTimeout()
-        if game_stats and "achievements" in game_stats:
-            for achievement in game_stats["achievements"]:
-                raw_achievement_id = achievement.get("id")
-                achievement_id = str(raw_achievement_id) if raw_achievement_id is not None else None
-                achievement_name = achievement["name"].strip() or achievement["name"]
-                if achievement_id is not None:
-                    if achievement_id in seen_achievement_ids:
-                        continue
-                    seen_achievement_ids.add(achievement_id)
-                elif achievement_name.casefold() in seen_achievement_names:
-                    continue
-                seen_achievement_names.add(achievement_name.casefold())
-                achievements.append(
-                    Achievement(
-                        achievement["unlock_time"],
-                        achievement_id=achievement_id,
-                        achievement_name=achievement_name,
-                    )
-                )
-
-        for dlc_id in self._dlc_ids_by_parent.get(normalized_game_id, []):
-            dlc_stats = self._stats_cache.get(dlc_id)
-            if not dlc_stats or "achievements" not in dlc_stats:
+        seen = set()
+        for achievement in stored:
+            key = achievement["id"] or achievement["name"].casefold()
+            if key in seen:
                 continue
-            for achievement in dlc_stats["achievements"]:
-                achievement_name = achievement["name"].strip() or achievement["name"]
-                normalized_name = achievement_name.casefold()
-                if normalized_name in seen_achievement_names:
-                    continue
-                seen_achievement_names.add(normalized_name)
-                achievements.append(
-                    Achievement(
-                        achievement["unlock_time"],
-                        achievement_name=achievement_name,
-                    )
+            seen.add(key)
+            achievements.append(
+                Achievement(
+                    achievement["unlock_time"],
+                    achievement_id=achievement["id"],
+                    achievement_name=achievement["name"],
                 )
+            )
         return achievements
+
+    def achievements_import_complete(self):
+        if self._achievement_counts is not None:
+            self._status.achievements_imported(*self._achievement_counts)
+            self._achievement_counts = None
+        if self._stats_cache.modified and self._achievements_owner is not None:
+            self._persistent_cache["achievements"] = self._stats_cache.dump(self._achievements_owner)
+            self._persistent_storage_state.modified = True
 
     async def prepare_game_times_context(self, game_ids: List[str]) -> Any:
         if self._user_info_cache.steam_id is None:
             raise AuthenticationRequired()
+        await self._wait_for_game_times()
 
-        if not self._times_cache.import_in_progress:
-            await self._websocket_client.refresh_game_times()
-        else:
-            logger.info("Game stats import already in progress")
-        await self._times_cache.wait_ready(
-            10 * 60
-        )  # Do not block later imports if one of the responses never arrives.
-        logger.info("Finished game times context prepare")
-
-    async def get_game_time(self, game_id: str, context: Dict[int, int]) -> GameTime:
+    async def get_game_time(self, game_id: str, context: Any) -> GameTime:
         game_time = self._times_cache.get(game_id) or {}
         time_played = game_time.get("time_played")
         last_played = game_time.get("last_played")
@@ -622,22 +685,24 @@ class SteamNetworkBackend(BackendInterface):
         if self._user_info_cache.steam_id is None:
             raise AuthenticationRequired()
 
-        return await self._websocket_client.retrieve_collections()
+        collections = await self._websocket_client.retrieve_collections()
+        settings: Dict[int, GameLibrarySettings] = {}
+        for name, app_ids in collections.items():
+            for app_id in app_ids:
+                setting = settings.setdefault(int(app_id), GameLibrarySettings(str(app_id), [], False))
+                if name.lower() == "hidden":
+                    setting.hidden = True
+                else:
+                    setting.tags.append(name)
+        return settings if collections else None
 
     async def get_game_library_settings(self, game_id: str, context: Any) -> GameLibrarySettings:
-        if not context:
+        if context is None:
             return GameLibrarySettings(game_id, None, None)
-        else:
-            game_in_collections = []
-            hidden = False
-            for collection_name in context:
-                if int(game_id) in context[collection_name]:
-                    if collection_name.lower() == "hidden":
-                        hidden = True
-                    else:
-                        game_in_collections.append(collection_name)
-
-            return GameLibrarySettings(game_id, game_in_collections, hidden)
+        setting = context.get(int(game_id))
+        if setting is None:
+            return GameLibrarySettings(game_id, [], False)
+        return GameLibrarySettings(game_id, setting.tags, setting.hidden)
 
     async def get_friends(self):
         if self._user_info_cache.steam_id is None:
@@ -648,18 +713,16 @@ class SteamNetworkBackend(BackendInterface):
         friends_nicknames = await self._websocket_client.get_friends_nicknames()
 
         friends = []
-        for friend_id in friends_infos:
-            friend = self._galaxy_user_info_from_user_info(str(friend_id), friends_infos[friend_id])
-            if str(friend_id) in friends_nicknames:
-                friend.user_name += f" ({friends_nicknames[friend_id]})"
-            friends.append(friend)
+        for friend_id, user_info in friends_infos.items():
+            name = user_info.name
+            if friend_id in friends_nicknames:
+                name += f" ({friends_nicknames[friend_id]})"
+            avatar_hash = user_info.avatar_hash.hex()
+            if avatar_hash == NO_AVATAR_SET:
+                avatar_hash = DEFAULT_AVATAR_HASH
+            avatar_url = AVATAR_URL_TEMPLATE.format(avatar_hash[0:2], avatar_hash)
+            friends.append(UserInfo(friend_id, name, avatar_url, STEAMCOMMUNITY_PROFILE_BASE_URL + friend_id))
         return friends
-
-    @staticmethod
-    def _galaxy_user_info_from_user_info(user_id, user_info):
-        avatar_url = avatar_url_from_avatar_hash(user_info.avatar_hash.hex())
-        profile_link = STEAMCOMMUNITY_PROFILE_BASE_URL + user_id
-        return UserInfo(user_id, user_info.name, avatar_url, profile_link)
 
     async def prepare_user_presence_context(self, user_ids: List[str]) -> Any:
         return await self._websocket_client.get_friends_info(user_ids)

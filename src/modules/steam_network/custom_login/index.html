@@ -46,6 +46,11 @@
 							</div>
 						</div>
 					</div>
+					<div class="import-demos">
+						<label><input type="checkbox" id="import-demos" disabled="disabled"> Also import demos and playtests</label>
+						<input type="hidden" id="import-demos-value" name="import_demos" value="no" disabled="disabled">
+					</div>
+					<p class="qr-login"><a class="gog-link" id="qr-login" href="/qr_start_finished">Sign in with a QR code</a> (no password needed)</p>
 					<p class="error-message error-message--start no-error" id="bad-password">
 						<img src="../../commonWeb/img/icon-error.svg" alt="" class="error-icon error-icon--aligned-top" /> You have entered your username or password incorrectly. Please check your username and password and try again.
 					</p>
@@ -95,7 +100,6 @@
 					</p>
 				</fieldset>
 			</form>
-			<p>This code is in beta. There are significant changes under the hood. Please report any errors you find!</p>
 		</main>
 		<footer class="main-footer">
 			<div class="main-footer__container">
@@ -294,7 +298,23 @@
 			}
 		}
 
+		//The choice goes along with whichever way to sign in the user picks
+		function handleImportDemos()
+		{
+			const checkbox = document.getElementById("import-demos");
+			const update = () => 
+			{
+				const value = checkbox.checked ? "yes" : "no";
+				document.getElementById("import-demos-value").value = value;
+				document.getElementById("qr-login").href = "/qr_start_finished?import_demos=" + value;
+			};
+			checkbox.checked = new URLSearchParams(window.location.search).get("import_demos") == "yes";
+			checkbox.addEventListener("change", update);
+			update();
+		}
+
 		window.addEventListener("load", handleParamsAndForms);
+		window.addEventListener("load", handleImportDemos);
 		window.addEventListener("load", getOs);
 	</script>
 </body>

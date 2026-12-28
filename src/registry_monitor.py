@@ -14,28 +14,6 @@ else:
 
     import os
 
-    class FileRegistryMonitor:
-
-        def __init__(self, filename):
-            self._filename = filename
-            self._stat = self._get_stat()
-
-        def _get_stat(self):
-            try:
-                st = os.stat(self._filename)
-            except OSError:
-                return (0, 0)
-            return (st.st_size, st.st_mtime_ns)
-
-        def is_updated(self):
-            current_stat = self._get_stat()
-            changed = self._stat != current_stat
-            self._stat = current_stat
-            return changed
-
-        def close(self):
-            pass
-
     class SteamAppStateMonitor:
         """Watch the files Steam actually updates on macOS.
 
@@ -56,6 +34,8 @@ else:
         def _tracked_files(self):
             steam_folder = self._steam_folder()
             files = [os.path.join(steam_folder, "registry.vdf")]
+            if not os.path.exists(os.path.join(steam_folder, "steamapps", "libraryfolders.vdf")):
+                return files  # Steam isn't set up. Looking for games would log an error every second.
             try:
                 # Imported lazily: client imports the galaxy API, which is only
                 # available once Galaxy has started the plugin.

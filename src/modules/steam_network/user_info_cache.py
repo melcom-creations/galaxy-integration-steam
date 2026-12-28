@@ -1,29 +1,13 @@
 import asyncio
-import base64
 import logging
-from typing import Optional, Dict, Callable
+from typing import Optional, Dict
 
-from .secure_credential_storage import SecureCredentialStorage
+from . import secure_credential_storage
 
 logger = logging.getLogger(__name__)
 
 class UserInfoCache:
-    def __init__(self, cached_key_getter: Optional[Callable[[], Optional[str]]] = None,
-                 cached_key_setter: Optional[Callable[[str], None]] = None):
-        """
-        cached_key_getter/cached_key_setter let the credential encryption key be
-        persisted across plugin restarts (see SecureCredentialStorage.resolve_key_v3).
-        Deriving the key fresh depends on volatile system state (an external
-        hardware-ID lookup, the machine's network adapter identifier) that
-        isn't guaranteed to be identical on every restart. Without a cache,
-        a key derived on one run may be unable to decrypt data encrypted with
-        a key derived on a previous run, forcing an unnecessary full re-login.
-        Both are optional so this class still works standalone if no cache
-        is wired up (falls back to deriving the key fresh every time, same
-        as before).
-        """
-        self._cached_key_getter = cached_key_getter
-        self._cached_key_setter = cached_key_setter
+    def __init__(self):
         self._steam_id: Optional[int] = None #unique id Steam assigns to the user
         self._account_username: Optional[str] = None #user name for the steam account.
         self._persona_name: Optional[str] = None #friendly name the user goes by in their display. It's what we use when saying "logged in" in the integration page.
@@ -47,82 +31,35 @@ class UserInfoCache:
         return all([self._steam_id is not None, self._account_username, self._persona_name, self._refresh_token])
 
 
-    def _get_cached_key(self) -> Optional[str]:
-        if self._cached_key_getter is None:
-            return None
+    def to_dict(self) -> Dict[str, str]:
+        """Return the login in encrypted form, or an empty dictionary if it cannot be protected."""
+        if not self.is_initialized():
+            return {}
         try:
-            return self._cached_key_getter()
-        except Exception as e:
-            logger.warning(f"Failed to read cached credential key: {e}")
-            return None
-
-    def _store_cached_key(self, key_b64: str):
-        if self._cached_key_setter is None:
-            return
-        try:
-            self._cached_key_setter(key_b64)
-        except Exception as e:
-            logger.warning(f"Failed to persist cached credential key: {e}")
-
-    def to_dict(self):
-        """Return encrypted credentials with version info"""
-        creds = {}
-        if self.is_initialized():
-            raw_creds = {
+            return secure_credential_storage.encrypt_credentials({
                 'steam_id': str(self._steam_id),
                 'refresh_token': self._refresh_token,
                 'account_username': self._account_username,
                 'persona_name': self._persona_name,
-            }
-            cached_key_b64 = self._get_cached_key()
-            if not cached_key_b64:
-                # No cached key yet - derive one now and persist it so future
-                # runs reuse this exact key instead of re-deriving it from
-                # volatile system state (which isn't guaranteed to come out
-                # the same way twice).
-                key = SecureCredentialStorage.resolve_key_v3(None)
-                cached_key_b64 = SecureCredentialStorage.encode_key_for_cache(key)
-                self._store_cached_key(cached_key_b64)
-            creds = SecureCredentialStorage.encrypt_credentials_v3(raw_creds, cached_key_b64)
-        return creds
+            })
+        except secure_credential_storage.CredentialStorageError as e:
+            logger.warning("The Steam login will not be remembered: %s", e)
+            return {}
 
     def from_dict(self, lookup: Dict[str, str]):
-        """Load and decrypt credentials with graceful error handling"""
+        """Load a saved login. When it cannot be read, the cache stays empty and the user signs in again."""
         if not lookup:
             return
-        
-        # Decrypt credentials with automatic format detection
-        # decrypt_credentials() detects format (v2, v3, or Base64) and decrypts accordingly
         try:
-            cached_key_b64 = self._get_cached_key()
-            derived_fresh_key = cached_key_b64 is None
-            if derived_fresh_key:
-                cached_key_b64 = SecureCredentialStorage.encode_key_for_cache(
-                    SecureCredentialStorage.resolve_key_v3(None)
-                )
-            decrypted_creds = SecureCredentialStorage.decrypt_credentials(lookup, cached_key_b64)
-
-            # Decryption succeeded - if we had to derive a key just now (no
-            # cache existed yet), lock it in so future runs reuse this exact
-            # key instead of re-deriving it from volatile system state.
-            if derived_fresh_key:
-                self._store_cached_key(cached_key_b64)
-
-            # Load decrypted values
-            if 'steam_id' in decrypted_creds:
-                self._steam_id = int(decrypted_creds['steam_id'])
-            if 'account_username' in decrypted_creds:
-                self._account_username = decrypted_creds['account_username']
-            if 'persona_name' in decrypted_creds:
-                self._persona_name = decrypted_creds['persona_name']
-            if 'refresh_token' in decrypted_creds:
-                self._refresh_token = decrypted_creds['refresh_token']
-                
-        except Exception as e:
-            logger.warning(f"Failed to decrypt credentials: {e}")
-            # Gracefully handle decryption failure - mimic current behavior
-            # Don't raise exception, just log and continue with empty state
-            pass
+            credentials = secure_credential_storage.decrypt_credentials(lookup)
+            steam_id = int(credentials['steam_id'])
+            self._account_username = credentials['account_username']
+            self._persona_name = credentials['persona_name']
+            self._refresh_token = credentials['refresh_token']
+            self._steam_id = steam_id
+        except (secure_credential_storage.CredentialStorageError, KeyError, ValueError) as e:
+            logger.warning("Cannot use the saved Steam login: %s", e)
+            self.Clear()
 
     @property
     def changed(self):

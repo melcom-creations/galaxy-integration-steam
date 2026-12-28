@@ -1,10 +1,8 @@
 from dataclasses import dataclass, field
-from dataclasses_json import DataClassJsonMixin, dataclass_json
-from typing import List, Dict, Optional, Set, AsyncGenerator
-import logging
+from typing import Collection, Dict, FrozenSet, Iterable, List, Optional, Set
 import json
-import copy
-import asyncio
+import logging
+import time
 
 from .cache_proto import ProtoCache
 from .protocol.protobuf_client import SteamLicense
@@ -13,8 +11,12 @@ from .w3_hack import WITCHER_3_DLCS_APP_IDS
 
 logger = logging.getLogger(__name__)
 
+DEMO_TYPES = frozenset(("demo", "beta"))  # Steam's internal name for a playtest is "beta"
 
-@dataclass_json
+# Titles, types and package contents can change on Steam without notice.
+FULL_REFRESH_INTERVAL_SECONDS = 30 * 24 * 60 * 60
+
+
 @dataclass
 class App:
     appid: str
@@ -23,200 +25,220 @@ class App:
     parent: Optional[str]
 
 
-@dataclass_json
 @dataclass
 class License:
     package_id: str
     shared: bool
-    app_ids: Set[str] = field(default_factory=set)
-
-
-@dataclass_json
-@dataclass
-class LicensesCache(DataClassJsonMixin):
-    licenses: List[License] = field(default_factory=list)
-    apps: Dict[str, App] = field(default_factory=dict)
-
-
-@dataclass
-class ParsingStatus:
-    package_ids: Set[str] = field(default_factory=set)
+    change_number: int = 0
+    parsed: bool = False
     app_ids: Set[str] = field(default_factory=set)
 
 
 class GamesCache(ProtoCache):
 
-    _VERSION = "1.0.0"
+    _VERSION = "2.0.0"
+    _LEGACY_VERSION = "1.0.0"
 
-    def __init__(self):
-        super(GamesCache, self).__init__()
-        self._storing_map: LicensesCache = LicensesCache()
-        self._license_by_package: Dict[str, License] = {}
+    def __init__(self, import_demos: bool = False):
+        super().__init__()
+        self.import_demos = import_demos
+        self._licenses: Dict[str, License] = {}
+        self._apps: Dict[str, App] = {}
+        self._refreshed_at: float = 0.0
 
-        self._sent_apps = []
+        self._pending_packages: Set[str] = set()
+        self._pending_apps: Set[str] = set()
+        self._stale_apps: Set[str] = set()
 
+        self._sent_apps: Dict[str, App] = {}
         self._apps_added: List[App] = []
         self.add_game_lever: bool = False
-
-        self._parsing_status = ParsingStatus()
 
     @property
     def version(self):
         return self._VERSION
 
-    def reset_storing_map(self):
-        self._storing_map = LicensesCache()
-        self._license_by_package = {}
-        self._parsing_status = ParsingStatus()
-        self._ready_event.clear()
+    @property
+    def _game_types(self) -> FrozenSet[str]:
+        return DEMO_TYPES | {"game"} if self.import_demos else frozenset(("game",))
 
-    def start_packages_import(self, steam_licenses: List[SteamLicense]):
-        self._parsing_status = ParsingStatus()
-        cached_package_ids = self.get_package_ids()
-        logger.debug(
-            "Licenses to parse: %d, cached package ids: %d",
-            len(steam_licenses),
-            len(cached_package_ids),
-        )
-        for steam_license in steam_licenses:
-            package_id = str(steam_license.license.package_id)
-            license_ = self._license_by_package.get(package_id)
+    # importing
+
+    def start_packages_import(self, steam_licenses: List[SteamLicense]) -> List[SteamLicense]:
+        """Take over the user's current licenses and return the ones whose details must be requested.
+
+        Known packages are kept, so one purchase costs one request instead of a full reload.
+        """
+        current = {str(item.license.package_id): item for item in steam_licenses}
+
+        for package_id in self._licenses.keys() - current.keys():
+            del self._licenses[package_id]
+
+        refresh_all = time.time() - self._refreshed_at > FULL_REFRESH_INTERVAL_SECONDS
+        self._stale_apps = set(self._apps) if refresh_all else set()
+        if refresh_all:
+            self._refreshed_at = time.time()
+
+        to_request = []
+        for package_id, item in current.items():
+            change_number = int(item.license.change_number)
+            license_ = self._licenses.get(package_id)
             if license_ is None:
-                license_ = License(package_id=package_id, shared=steam_license.shared)
-                self._storing_map.licenses.append(license_)
-                self._license_by_package[package_id] = license_
-            else:
-                license_.shared = steam_license.shared
-            self._parsing_status.package_ids.add(package_id)
+                license_ = self._licenses[package_id] = License(package_id, item.shared, change_number)
+            license_.shared = item.shared
+            if license_.change_number != change_number:
+                license_.change_number = change_number
+                license_.parsed = False
+            if refresh_all or not license_.parsed or not license_.app_ids <= self._apps.keys():
+                to_request.append(item)
+
+        self._pending_packages = {str(item.license.package_id) for item in to_request}
+        self._pending_apps = set()
         self._update_ready_state()
+        return to_request
 
-    def consume_added_games(self):
-        apps = self._apps_added
-        self._apps_added = []
-        games = []
-        for app in apps:
-            self._sent_apps.append(app)
-            if app.type == "game":
-                games.append(app)
-        return games
-
-    def get_package_ids(self) -> Set[str]:
-        if not self._storing_map:
-            return set()
-        return set([license.package_id for license in copy.copy(self._storing_map).licenses])
-
-    def get_resolved_packages(self) -> Set[str]:
-        if not self._storing_map:
-            return set()
-        packages = set()
-        storing_map = copy.copy(self._storing_map)
-        for license in storing_map.licenses:
-            if license.app_ids:
-                resolved = True
-                for app in license.app_ids:
-                    if app not in storing_map.apps:
-                        resolved = False
-                if resolved:
-                    packages.add(license.package_id)
-        return packages
-
-    def update_license_ownership(self, steam_licenses: List[SteamLicense]):
-        for steam_license in steam_licenses:
-            package_id = str(steam_license.license.package_id)
-            license_ = self._license_by_package.get(package_id)
-            if license_ is not None:
-                license_.shared = steam_license.shared
-
-    def update_packages(self, package_id):
-        self._parsing_status.package_ids.discard(str(package_id))
-        self._update_ready_state()
-
-    async def __consume_resolved_apps(self, shared_licenses: bool, apptype: str):
-        storing_map = copy.copy(self._storing_map)
-        for license in storing_map.licenses:
-            await asyncio.sleep(0.0001)  # do not block event loop; waiting one frame (0) was not enough 78#issuecomment-687140437
-            if license.shared != shared_licenses:
-                continue
-            for appid in license.app_ids:
-                if appid not in self._storing_map.apps:
-                    logger.warning("Tried to retrieve unresolved app: %s for license: %s!", appid, license.package_id)
-                    continue
-                app = self._storing_map.apps[appid]
-                if app.type == apptype:
-                    self._sent_apps.append(app)
-                    yield app
-                # Necessary for the Witcher 3 => Witcher 3 GOTY import hack
-                elif apptype == 'game' and app.type == 'dlc' and appid in WITCHER_3_DLCS_APP_IDS:
-                    yield app
-
-    async def get_owned_games(self) -> AsyncGenerator[App, None]:
-        async for app in self.__consume_resolved_apps(False, 'game'):
-            yield app
-
-    async def get_dlcs(self) -> AsyncGenerator[App, None]:
-        async for app in self.__consume_resolved_apps(False, 'dlc'):
-            yield app
-
-    async def get_shared_games(self) -> AsyncGenerator[App, None]:
-        async for app in self.__consume_resolved_apps(True, 'game'):
-            yield app
-
-    def update_license_apps(self, package_id, appid) -> bool:
+    def set_package_apps(self, package_id: str, app_ids: Iterable[str]) -> List[str]:
+        """Store what a package contains and return the apps whose details must be requested."""
         package_id = str(package_id)
-        appid = str(appid)
-        license_ = self._license_by_package.get(package_id)
+        license_ = self._licenses.get(package_id)
+        to_request = []
         if license_ is None:
-            logger.warning("Received app %s for unknown package %s", appid, package_id)
-            return False
-
-        license_.app_ids.add(appid)
-        if appid in self._storing_map.apps or appid in self._parsing_status.app_ids:
-            return False
-
-        self._parsing_status.app_ids.add(appid)
+            logger.warning("Received details of unknown package %s", package_id)
+        else:
+            license_.app_ids = {str(appid) for appid in app_ids}
+            license_.parsed = True
+            for appid in license_.app_ids:
+                if appid in self._pending_apps:
+                    continue
+                if appid not in self._apps or appid in self._stale_apps:
+                    self._stale_apps.discard(appid)
+                    self._pending_apps.add(appid)
+                    to_request.append(appid)
+        self._pending_packages.discard(package_id)
         self._update_ready_state()
-        return True
+        return to_request
 
-    def update_app_title(self, appid, title, type, parent):
+    def set_app(self, appid: str, title: str, type_: str, parent: Optional[str]):
         appid = str(appid)
-        parent = str(parent) if parent is not None else None
-        self._parsing_status.app_ids.discard(appid)
-        new_app = App(appid=appid, title=title, type=type, parent=parent)
-        self._storing_map.apps[appid] = new_app
-        if self.add_game_lever and new_app not in self._sent_apps:
-            self._apps_added.append(new_app)
+        app = App(appid, title, type_, str(parent) if parent is not None else None)
+        self._apps[appid] = app
+        if self.add_game_lever and self._sent_apps.get(appid) != app:
+            self._apps_added.append(app)
+        self._pending_apps.discard(appid)
+        self._update_ready_state()
 
+    def skip_package(self, package_id: str):
+        """Stop waiting for a package Steam won't describe. It is tried again at the next login."""
+        self._pending_packages.discard(str(package_id))
+        self._update_ready_state()
+
+    def skip_app(self, appid: str):
+        """Stop waiting for an app Steam won't describe. It is tried again at the next login."""
+        self._pending_apps.discard(str(appid))
         self._update_ready_state()
 
     def _update_ready_state(self):
-        if not self._parsing_status.package_ids and not self._parsing_status.app_ids:
-            if self._ready_event.is_set():
-                return
-            logger.info("Setting state to ready")
-            self._ready_event.set()
-        else:
+        if self._pending_packages or self._pending_apps:
             self._ready_event.clear()
+        elif not self._ready_event.is_set():
+            logger.info("Games cache is ready: %d packages, %d apps", len(self._licenses), len(self._apps))
+            self._ready_event.set()
 
-    def dump(self):
-        cache_json = {}
-        cache_json['licenses'] = self._storing_map.to_json()
-        cache_json['version'] = self.version
-        return json.dumps(cache_json)
+    # reading
 
-    def loads(self, persistent_cache):
-        cache = json.loads(persistent_cache)
+    def _get_apps(self, shared: bool, types: Collection[str]) -> List[App]:
+        result = []
+        for license_ in self._licenses.values():
+            if license_.shared != shared:
+                continue
+            for appid in license_.app_ids:
+                app = self._apps.get(appid)
+                if app is None:
+                    continue
+                if app.type in types:
+                    self._sent_apps[appid] = app
+                    result.append(app)
+                # Necessary for the Witcher 3 => Witcher 3 GOTY import hack
+                elif "game" in types and app.type == "dlc" and appid in WITCHER_3_DLCS_APP_IDS:
+                    result.append(app)
+        return result
 
-        if 'version' not in cache or cache['version'] != self.version:
-            logging.error("New plugin version, refreshing cache")
+    def get_owned_games(self) -> List[App]:
+        return self._get_apps(False, self._game_types)
+
+    def get_dlcs(self) -> List[App]:
+        return self._get_apps(False, ("dlc",))
+
+    def get_skipped_apps(self, imported_app_ids: Collection[str]) -> Dict[str, List[str]]:
+        """The user's own apps that are not in the given ones, by type."""
+        skipped: Dict[str, Set[str]] = {}
+        for license_ in self._licenses.values():
+            if license_.shared:
+                continue
+            for appid in license_.app_ids.difference(imported_app_ids):
+                app = self._apps.get(appid)
+                skipped.setdefault(app.type if app is not None else "no details", set()).add(appid)
+        return {type_: sorted(app_ids, key=int) for type_, app_ids in sorted(skipped.items())}
+
+    def get_shared_games(self) -> List[App]:
+        return self._get_apps(True, ("game",))
+
+    def consume_added_games(self) -> List[App]:
+        """Games that appeared since the last import, without those only borrowed through Family Sharing."""
+        apps, self._apps_added = self._apps_added, []
+        if not apps:
+            return []
+        owned, shared = set(), set()
+        for license_ in self._licenses.values():
+            (shared if license_.shared else owned).update(license_.app_ids)
+        games = []
+        for app in apps:
+            self._sent_apps[app.appid] = app
+            if app.type in self._game_types and (app.appid in owned or app.appid not in shared):
+                games.append(app)
+        return games
+
+    # saving
+
+    def dump(self) -> str:
+        return json.dumps({
+            "version": self.version,
+            "refreshed_at": int(self._refreshed_at),
+            "licenses": [
+                [l.package_id, int(l.shared), l.change_number, int(l.parsed), sorted(l.app_ids, key=int)]
+                for l in self._licenses.values()
+            ],
+            "apps": [[a.appid, a.title, a.type, a.parent] for a in self._apps.values()],
+        }, separators=(",", ":"))
+
+    def loads(self, persistent_cache: str):
+        try:
+            cache = json.loads(persistent_cache)
+            version = cache.get("version")
+            if version == self._VERSION:
+                self._licenses = {
+                    package_id: License(package_id, bool(shared), change_number, bool(parsed), set(app_ids))
+                    for package_id, shared, change_number, parsed, app_ids in cache["licenses"]
+                }
+                self._apps = {row[0]: App(*row) for row in cache["apps"]}
+                self._refreshed_at = float(cache["refreshed_at"])
+            elif version == self._LEGACY_VERSION:
+                # The cache of plugin 2.1.12 and earlier. It has no change numbers, so all is requested once more.
+                cache = json.loads(cache["licenses"])
+                self._licenses = {
+                    str(l["package_id"]): License(str(l["package_id"]), bool(l["shared"]), app_ids=set(map(str, l["app_ids"])))
+                    for l in cache["licenses"]
+                }
+                self._apps = {
+                    str(a["appid"]): App(
+                        str(a["appid"]), a["title"], a["type"], str(a["parent"]) if a["parent"] is not None else None)
+                    for a in cache["apps"].values()
+                }
+            else:
+                logger.info("Unknown games cache version %s, starting with an empty cache", version)
+                return
+        except (ValueError, KeyError, TypeError, AttributeError):
+            logger.exception("Cannot read the saved games cache, starting with an empty one")
+            self._licenses, self._apps, self._refreshed_at = {}, {}, 0.0
             return
-
-        self._storing_map = LicensesCache.from_json(cache['licenses'])
-        self._license_by_package = {
-            license_.package_id: license_
-            for license_ in self._storing_map.licenses
-        }
-        for app in self._storing_map.apps.values():
-            app.appid = str(app.appid)
-            if app.parent is not None:
-                app.parent = str(app.parent)
-        logging.info(f"Loaded games from cache {self._storing_map}")
+        logger.info("Loaded %d packages and %d apps from cache", len(self._licenses), len(self._apps))

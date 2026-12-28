@@ -96,6 +96,22 @@ def anonymise_sensitive_params(params, sensitive_params):
 
     return params
 
+# Changed from the original library, which logs every message in full. That put
+# the names and IDs of the user's friends in a file people share to get help.
+LOGGED_KEYS = ("game_id", "platform_name", "next_step")
+
+
+def summarise(value, key=None):
+    """Describe a message for the log: its shape and the games concerned, but nothing personal."""
+    if value is None or isinstance(value, bool) or value == "****" or key in LOGGED_KEYS:
+        return value
+    if isinstance(value, dict):
+        return {k: summarise(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return "<%d items>" % len(value)
+    return "<%s>" % type(value).__name__
+
+
 class Connection():
     def __init__(self, reader, writer, encoder=json.JSONEncoder()):
         self._active = True
@@ -150,7 +166,7 @@ class Connection():
 
         logger.info(
             "Sending request: id=%s, method=%s, params=%s",
-            request_id, method, anonymise_sensitive_params(params, sensitive_params)
+            request_id, method, summarise(anonymise_sensitive_params(params, sensitive_params))
         )
 
         self._send_request(request_id, method, params)
@@ -168,7 +184,7 @@ class Connection():
 
         logger.info(
             "Sending notification: method=%s, params=%s",
-            method, anonymise_sensitive_params(params, sensitive_params)
+            method, summarise(anonymise_sensitive_params(params, sensitive_params))
         )
 
         self._send_notification(method, params)
@@ -326,7 +342,8 @@ class Connection():
             "id": request_id,
             "result": result
         }
-        self._send(response, logging.INFO)
+        logger.info("Sending response: id=%s, result=%s", request_id, summarise(result))
+        self._send(response, logging.NOTSET)
 
     def _send_error(self, request_id, error):
         response = {
@@ -355,7 +372,7 @@ class Connection():
 
     @staticmethod
     def _log_request(request, sensitive_params):
-        params = anonymise_sensitive_params(request.params, sensitive_params)
+        params = summarise(anonymise_sensitive_params(request.params, sensitive_params))
         if request.id is not None:
             logger.info("Handling request: id=%s, method=%s, params=%s", request.id, request.method, params)
         else:
@@ -363,7 +380,7 @@ class Connection():
 
     @staticmethod
     def _log_response(response, sensitive_params):
-        result = anonymise_sensitive_params(response.result, sensitive_params)
+        result = summarise(anonymise_sensitive_params(response.result, sensitive_params))
         logger.info("Handling response: id=%s, result=%s", response.id, result)
 
     @staticmethod

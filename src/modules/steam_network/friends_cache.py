@@ -58,14 +58,8 @@ class FriendsCache(ProtoCache):
         self._info_map[user_id] = ProtoUserInfo()
 
     def _remove(self, user_id):
-        pending = self._pending_map.pop(user_id, None)
-        user_info = self._info_map.pop(user_id, None)
-        if user_info is None:
-            return  # user is not in cache
-        if pending is None:
-            # removed ready user
-            if self.removed_handler is not None:
-                self.removed_handler(user_id)
+        self._pending_map.pop(user_id, None)
+        self._info_map.pop(user_id, None)
 
     async def update(self, user_id, user_info: ProtoUserInfo):
         current_info = self._info_map.get(user_id)
@@ -85,6 +79,4 @@ class FriendsCache(ProtoCache):
                 available_info.state = True
             if available_info.ready():
                 del self._pending_map[user_id]
-                if self.added_handler is not None:
-                    self.added_handler(user_id, current_info)
                 self._update_ready_state()  # if pending is empty

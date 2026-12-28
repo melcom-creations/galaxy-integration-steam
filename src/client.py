@@ -62,7 +62,8 @@ class CaseInsensitiveDict(dict):
 
 
 def load_vdf(path: str) -> Dict[str, Any]:
-    return vdf.load(open(path, encoding="utf-8", errors="replace"), mapper=CaseInsensitiveDict)
+    with open(path, encoding="utf-8", errors="replace") as file:
+        return vdf.load(file, mapper=CaseInsensitiveDict)
 
 
 winreg: Any = None
@@ -98,7 +99,6 @@ if platform.system() == "Windows":
                             value_index += 1
                         except OSError:
                             break
-                    winreg.CloseKey(sub_key)
                 apps_dict[sub_key_name] = sub_key_dict
                 sub_key_index += 1
             except OSError:
@@ -257,8 +257,8 @@ def get_library_folders() -> Iterable[str]:
 def get_client_executable() -> Optional[str]:
     if platform.system() == "Windows":
         try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam")
-            return str(winreg.QueryValueEx(key, "SteamExe")[0])
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                return str(winreg.QueryValueEx(key, "SteamExe")[0])
         except OSError:
             logger.info("Steam not installed")
             return None
@@ -271,8 +271,8 @@ def get_client_executable() -> Optional[str]:
 def get_configuration_folder():
     if platform.system() == "Windows":
         try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam")
-            return str(winreg.QueryValueEx(key, "SteamPath")[0])
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                return str(winreg.QueryValueEx(key, "SteamPath")[0])
         except OSError:
             logger.info("Steam not installed")
             return None
@@ -313,6 +313,21 @@ def get_app_manifests(library_folders: Iterable[str]) -> Iterable[str]:
 def app_id_from_manifest_path(path):
     app_id = os.path.basename(path)[len('appmanifest_'):-4]
     return normalize_app_id(app_id)
+
+
+def get_local_sizes() -> Dict[str, Optional[int]]:
+    """Read the size on disk of every installed or downloading game. None means that it cannot be read."""
+    sizes: Dict[str, Optional[int]] = {}
+    for path in get_app_manifests(get_library_folders()):
+        size = None
+        try:
+            app_state = load_vdf(path)["AppState"]
+            installed = StateFlags.FullyInstalled in StateFlags(int(app_state["StateFlags"]))
+            size = int(app_state["SizeOnDisk" if installed else "BytesDownloaded"])
+        except Exception as e:
+            logger.warning("Cannot read the size in %s: %r", path, e)
+        sizes[app_id_from_manifest_path(path)] = size
+    return sizes
 
 
 def get_installed_games(library_paths: Iterable[str]) -> Iterable[str]:

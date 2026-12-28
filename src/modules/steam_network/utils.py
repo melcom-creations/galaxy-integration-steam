@@ -127,17 +127,14 @@ def translate_error(result: EResult):
 
     return UnknownError(data=data)
 
-_NEXT_STEP = {
-    "window_title": "Login to Steam",
-    "window_width": 500,
-    "window_height": 460,
-    "start_uri": None,
-    "end_uri_regex": None
-}
+def next_step_response(start_uri: str, end_uri_regex: str) -> NextStep:
+    return NextStep("web_session", {
+        "window_title": "Login to Steam",
+        "window_width": 500,
+        "window_height": 460,
+        "start_uri": start_uri,
+        "end_uri_regex": end_uri_regex,
+    })
 
 def next_step_response_simple(display: DisplayUriHelper, errored:bool = False, **kwargs) -> NextStep:
-    next_step = _NEXT_STEP
-    next_step['start_uri'] = display.GetStartUri(errored, **kwargs)
-    next_step['end_uri_regex'] = display.GetEndUriRegex()
-
-    return NextStep("web_session", next_step)
+    return next_step_response(display.GetStartUri(errored, **kwargs), display.GetEndUriRegex())

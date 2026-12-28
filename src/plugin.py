@@ -15,9 +15,7 @@ import subprocess
 import ssl
 import webbrowser
 import time
-from functools import partial
-from contextlib import suppress
-from typing import List, Optional, NewType, Dict, AsyncGenerator, Any, Callable, Type
+from typing import List, Optional, NewType, Dict, AsyncGenerator, Any, Type
 
 import traceback
 import certifi
@@ -46,15 +44,14 @@ from galaxy.api.consts import Platform
 from backend_interface import BackendInterface
 from backend_steam_network import SteamNetworkBackend
 from http_client import HttpClient
+from settings import load_settings
+from status import StatusReporter
+from windows_notification import WindowsNotifier
 from client import (
-    StateFlags,
     local_games_list,
     get_state_changes,
     get_client_executable,
-    load_vdf,
-    get_library_folders,
-    get_app_manifests,
-    app_id_from_manifest_path,
+    get_local_sizes,
 )
 from persistent_cache_state import PersistentCacheState
 from registry_monitor import get_steam_registry_monitor
@@ -66,8 +63,8 @@ logger = logging.getLogger(__name__)
 Timestamp = NewType("Timestamp", float)
 
 COOLDOWN_TIME = 5
-AUTH_SETUP_ON_VERSION__CACHE_KEY = "auth_setup_on_version"
 
+# The Plugin Updater can insert code for the Steam Achievement Notifier. That code calls this function.
 def is_windows():
     return platform.system().lower() == "windows"
 
@@ -84,11 +81,13 @@ class SteamPlugin(Plugin):
         # HTTP client.
         self._ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self._ssl_context.load_verify_locations(certifi.where())
-        self._http_client = HttpClient()
+        self._http_client = HttpClient(self._ssl_context)
 
         # Cache management.
         self._persistent_storage_state = PersistentCacheState()
         self._pushing_cache_task = asyncio.create_task(asyncio.sleep(0))
+
+        self._notifier = WindowsNotifier()
 
         # Backend client.
         self.__backend: Optional[BackendInterface] = None
@@ -106,29 +105,17 @@ class SteamPlugin(Plugin):
         return self.__backend
 
     def handshake_complete(self):
-        self.__backend = self._load_steam_network_backend()
+        settings = load_settings()
+        status = StatusReporter(self._notifier.show if settings.notifications else None)
+        status.started(__version__)
+        self.__backend = SteamNetworkBackend(
+            self._http_client, self._ssl_context, self._persistent_storage_state, self.persistent_cache,
+            self.update_user_presence, self.store_credentials, self.add_game, self.lost_authentication,
+            settings, status)
         logger.info("Handshake complete")
 
-    def _load_steam_network_backend(self):
-        http_client : HttpClient = self._http_client
-        persistent_storage_state=self._persistent_storage_state
-        persistent_cache=self.persistent_cache
-        store_credentials=self.store_credentials
-        ssl_context=self._ssl_context
-        update_user_presence=self.update_user_presence
-        add_game=self.add_game
-
-        return SteamNetworkBackend(http_client, ssl_context, persistent_storage_state, persistent_cache, update_user_presence, store_credentials, add_game)
-
     async def pass_login_credentials(self, step, credentials, cookies):
-        result = await self._backend.pass_login_credentials(step, credentials, cookies)
-        self.__store_current_version_in_cache(key=AUTH_SETUP_ON_VERSION__CACHE_KEY)
-        return result
-
-    def __store_current_version_in_cache(self, key: str):
-        if self.persistent_cache.get(key) != __version__:
-            self.persistent_cache[key] = __version__
-            self.push_cache()
+        return await self._backend.pass_login_credentials(step, credentials, cookies)
 
     async def authenticate(self, stored_credentials=None):
         try:
@@ -144,14 +131,16 @@ class SteamPlugin(Plugin):
 
     async def shutdown(self):
         self._regmon.close()
-        await self._http_client.close()
-        await self._backend.shutdown()
+        if self.__backend is not None:
+            await self.__backend.shutdown()
 
-        with suppress(asyncio.CancelledError):
-            self._update_local_games_task.cancel()
-            self._pushing_cache_task.cancel()
-            await self._update_local_games_task
-            await self._pushing_cache_task
+        tasks = (self._update_local_games_task, self._pushing_cache_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.get_running_loop().run_in_executor(None, self._notifier.close)
+        if self._persistent_storage_state.modified:
+            self.push_cache()
 
     async def get_owned_games(self) -> List[Game]:
         return await self._backend.get_owned_games()
@@ -252,7 +241,7 @@ class SteamPlugin(Plugin):
             self._update_local_games_task = asyncio.create_task(self._update_local_games())
 
         if self._pushing_cache_task.done() and self._persistent_storage_state.modified:
-            self._pushing_cache = asyncio.create_task(self._push_cache())
+            self._pushing_cache_task = asyncio.create_task(self._push_cache())
 
     async def get_local_games(self) -> List[LocalGame]:
         loop = asyncio.get_running_loop()
@@ -277,27 +266,11 @@ class SteamPlugin(Plugin):
     async def uninstall_game(self, game_id):
         SteamPlugin._steam_command("uninstall", game_id)
 
-    async def prepare_local_size_context(self, game_ids: List[str]) -> Dict[str, str]:
-        library_folders = get_library_folders()
-        app_manifests = list(get_app_manifests(library_folders))
-        return {app_id_from_manifest_path(path): path for path in app_manifests}
+    async def prepare_local_size_context(self, game_ids: List[str]) -> Dict[str, Optional[int]]:
+        return await asyncio.get_running_loop().run_in_executor(None, get_local_sizes)
 
-    async def get_local_size(self, game_id: str, context: Dict[str, str]) -> Optional[int]:
-        try:
-            manifest_path = context[game_id]
-        except KeyError:
-            return 0
-        try:
-            manifest = load_vdf(manifest_path)
-            app_state = manifest["AppState"]
-            state_flags = StateFlags(int(app_state["StateFlags"]))
-            if StateFlags.FullyInstalled in state_flags:
-                return int(app_state["SizeOnDisk"])
-            else:
-                return int(app_state["BytesDownloaded"])
-        except Exception as e:
-            logger.warning("Cannot parse SizeOnDisk in %s: %r", manifest_path, e)
-            return None
+    async def get_local_size(self, game_id: str, context: Dict[str, Optional[int]]) -> Optional[int]:
+        return context.get(game_id, 0)
 
     async def shutdown_platform_client(self) -> None:
         launch_debounce_time = 30

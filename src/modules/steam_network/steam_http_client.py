@@ -15,10 +15,9 @@ class SteamHttpClient:
 
     async def get_servers(self, cell_id) -> List[str]:
         url = f"https://api.steampowered.com/ISteamDirectory/GetCMList/v1/?cellid={cell_id}"
-        response = await self._http_client.get(url)
+        data = await self._http_client.get_json(url)
         try:
-            data = await response.json()
             return data['response']['serverlist_websockets']
-        except (ValueError, KeyError) :
+        except (TypeError, KeyError):
             logger.exception("Can not parse backend response")
             raise UnknownBackendResponse()

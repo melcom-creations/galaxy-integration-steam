@@ -12,10 +12,7 @@ class ProtoCache:
         self._pending_map: Dict = {}
         self._info_map: Dict = {}
         self._ready_event = asyncio.Event()
-        self._new = True
         self.updated_handler: Any = None
-        self.added_handler = None
-        self.removed_handler = None
 
     @abstractmethod
     def _reset(self, args):
@@ -59,27 +56,11 @@ class ProtoCache:
         result = self._info_map.get(key, default)
         return result
 
-    def __getitem__(self, key):
-        result = self._info_map.get(key)
-        if result is not None:
-            return result
-        else:
-            raise KeyError(f"No {key} present")
-
     def get_keys(self):
         yield from self._info_map.keys()
-
-    def __iter__(self):
-        yield from self._info_map.items()
-
-    def __contains__(self, identifier):
-        return identifier in self._info_map
 
     def _update_ready_state(self):
         if not self._pending_map:
             self._ready_event.set()
         else:
             self._ready_event.clear()
-
-    def __len__(self):
-        return len(self._info_map)

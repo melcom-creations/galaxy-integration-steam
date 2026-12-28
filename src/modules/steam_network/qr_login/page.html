@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in to Steam for GOG Galaxy</title>
+<style>
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+	margin: 0; min-height: 100vh; padding: 20px; display: flex; align-items: center; justify-content: center;
+	font: 14px/1.5 Lato, "Segoe UI", system-ui, sans-serif; color: #f2f2f2; background: #2c2b2e;
+}
+main { width: 100%; max-width: 440px; text-align: center; }
+h1 { margin: 0 0 8px; font-size: 20px; line-height: 1.3; }
+p { margin: 0 0 12px; }
+ol { display: inline-block; margin: 0 0 12px; padding-left: 20px; text-align: left; }
+.code { width: 200px; height: 200px; margin: 0 auto 12px; border-radius: 6px; overflow: hidden; background: #fff; }
+.browser .code { width: 260px; height: 260px; }
+.code svg { display: block; width: 100%; height: 100%; }
+.code.scanned { opacity: .15; }
+.quiet { color: #b9b8bb; font-size: 13px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px 20px; justify-content: center; margin-top: 16px; }
+a, button { font: inherit; color: #c0a4e3; background: none; border: 0; padding: 4px; text-decoration: underline; cursor: pointer; }
+a:focus-visible, button:focus-visible { outline: 2px solid #c0a4e3; outline-offset: 2px; }
+</style>
+</head>
+<body class="$VIEW">
+<main>
+	<h1 id="title">Sign in with a QR code</h1>
+	<div id="where" hidden>
+		<p>The code is open in your web browser. Scan it there with the Steam app on your phone.</p>
+		<p class="quiet">This window continues by itself once you approve the sign-in.</p>
+	</div>
+	<div id="scan" hidden>
+		<div class="code" id="code"></div>
+		<ol id="steps">
+			<li>Open the Steam app on your phone.</li>
+			<li>Tap the Steam Guard shield, then scan this code.</li>
+			<li>Approve the sign-in.</li>
+		</ol>
+		<p class="quiet">Only scan it if you are connecting GOG Galaxy yourself right now.</p>
+	</div>
+	<p id="message" role="status"></p>
+	<div class="actions" id="actions" hidden>
+		<button type="button" id="show">Show the code here</button>
+		<a href="qr_start_finished" id="retry" hidden>Try again</a>
+		<a href="qr_password_finished" id="password">Use a password instead</a>
+	</div>
+</main>
+<script>
+"use strict";
+const inGalaxy = document.body.classList.contains("window");
+const el = id => document.getElementById(id);
+let showHere = !inGalaxy, code = "", misses = 0;
+
+function render(status) {
+	const waiting = status.state === "waiting" || status.state === "scanned";
+	const failed = status.state === "failed";
+	if (status.code !== code) {
+		code = status.code;
+		el("code").innerHTML = code; // drawn by the plugin itself
+	}
+	if (!status.browser_opened) showHere = true;
+	el("code").classList.toggle("scanned", status.state === "scanned");
+	el("steps").hidden = status.state === "scanned";
+	el("scan").hidden = !(waiting && showHere);
+	el("where").hidden = !(waiting && !showHere);
+	el("actions").hidden = !inGalaxy;
+	el("show").hidden = !waiting || showHere;
+	el("retry").hidden = !failed;
+	el("title").textContent = status.state === "approved" ? "You're signed in" : "Sign in with a QR code";
+	el("message").textContent = {
+		starting: "Getting a code from Steam…",
+		scanned: "Code scanned. Approve the sign-in on your phone.",
+		approved: inGalaxy ? "Connecting…" : "You can close this tab and go back to GOG Galaxy.",
+		failed: status.message + (inGalaxy ? "" : " Go back to GOG Galaxy to try again."),
+	}[status.state] || "";
+	if (status.state === "approved" && inGalaxy) location.href = "qr_approved_finished";
+	return status.state === "approved" || failed;
+}
+
+async function update() {
+	let done = false;
+	try {
+		const response = await fetch("status", {cache: "no-store"});
+		if (!response.ok) throw new Error(response.status);
+		done = render(await response.json());
+		misses = 0;
+	} catch (error) {
+		if (++misses >= 5) {
+			render({state: "failed", code: "", browser_opened: true, message: "This sign-in has ended."});
+			el("actions").hidden = true;
+			done = true;
+		}
+	}
+	if (!done) setTimeout(update, 1000);
+}
+el("show").addEventListener("click", () => { showHere = true; el("scan").hidden = false; el("where").hidden = true; el("show").hidden = true; });
+update();
+</script>
+</body>
+</html>

@@ -6,46 +6,10 @@ from .protocol.steam_types import ProtoUserInfo
 
 import re
 import logging
-import asyncio
+
 logger = logging.getLogger(__name__)
 
-
-def _translate_string(game_id, string, translations_cache):
-    token_list = translations_cache[int(game_id)]
-    for token in token_list.tokens:
-        if token.name.lower() == string.lower():
-            return token.value
-
-
-async def _translate_presence(user_info, status : str , token_list):
-                    replaced = True
-                    max_depth = 10
-                    current_depth = 0
-                    while replaced:
-                        if current_depth >= max_depth:
-                            logger.info(f"Unable to resolve rich presence translation for {user_info}")
-                            return None
-                        current_depth += 1
-                        replaced = False
-
-                        params = user_info.rich_presence.keys()
-                        for param in params:
-                            if "%"+param.lower()+"%" in status.lower():
-                                param_replace = re.compile(re.escape("%"+param+"%"), re.IGNORECASE)
-                                status = param_replace.sub(user_info.rich_presence.get(param), status)
-                                replaced = True
-
-                        for token in token_list.tokens:
-                            if re.findall(rf'{token.name.lower()}(\s|#|%|\Z)', status.lower()):
-                                token_replace = re.compile(rf'{re.escape(token.name)}(\s|#|%|\Z)', re.IGNORECASE)
-                                status = token_replace.sub(token.value, status)
-                                replaced = True
-                                break
-
-                        status = status.replace("{"," ")
-                        status = status.replace("}"," ")
-
-                    return status
+MAX_TRANSLATION_ROUNDS = 10
 
 
 async def presence_from_user_info(user_info: ProtoUserInfo, translations_cache: dict) -> UserPresence:
@@ -69,8 +33,6 @@ async def presence_from_user_info(user_info: ProtoUserInfo, translations_cache: 
 
     status = None
     if user_info.rich_presence is not None:
-        logger.info(f"Attempting to resolve rich presence from {user_info}")
-        check_for_params = r"%.*%"
         status = user_info.rich_presence.get("steam_display")
         if not status:
             status = user_info.rich_presence.get("status")
@@ -79,16 +41,29 @@ async def presence_from_user_info(user_info: ProtoUserInfo, translations_cache: 
                 numeric_game_id = int(game_id) if game_id is not None else None
                 translation_tokens = translations_cache.get(numeric_game_id) if numeric_game_id is not None else None
                 if translation_tokens:
-                    try:
-                        status = await asyncio.wait_for(_translate_presence(user_info, status, translation_tokens), timeout=1)
-                    except asyncio.TimeoutError:
-                        logger.info(f"Timed out translating presence {user_info.rich_presence} using {translation_tokens}")
+                    # A translation can contain further parameters and tokens, so repeat until nothing changes
+                    for _ in range(MAX_TRANSLATION_ROUNDS):
+                        replaced = False
+                        for param, value in user_info.rich_presence.items():
+                            if f"%{param.lower()}%" in status.lower():
+                                status = re.sub(re.escape(f"%{param}%"), value, status, flags=re.IGNORECASE)
+                                replaced = True
+                        for token in translation_tokens.tokens:
+                            if re.search(rf'{token.name.lower()}(\s|#|%|\Z)', status.lower()):
+                                status = re.sub(rf'{re.escape(token.name)}(\s|#|%|\Z)', token.value, status, flags=re.IGNORECASE)
+                                replaced = True
+                                break
+                        status = status.replace("{", " ").replace("}", " ")
+                        if not replaced:
+                            break
+                    else:
+                        logger.debug("Unable to resolve rich presence translation")
                         status = None
-                elif "#" in status or re.findall(check_for_params, status):
-                    logger.info(f"Skipping not simple rich presence status {status}")
+                elif "#" in status or re.search(r"%.*%", status):
+                    logger.debug("Skipping not simple rich presence status")
                     status = None
             except Exception as e:
-                logger.info(f"Unable to translate rich presence {status} due to  {repr(e)}")
+                logger.info("Unable to translate rich presence due to %r", e)
                 status = None
 
     return UserPresence(
