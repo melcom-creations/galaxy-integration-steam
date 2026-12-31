@@ -4,6 +4,48 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.2.0-64bit
+
+**You need to sign in to Steam once more after updating.**
+
+### Added for Version 2.2.0-64bit
+
+- **Sign in with a QR code:** Choose "Sign in with a QR code" in the Steam sign-in window, then scan and approve it with the Steam app on your phone. No password is entered on the computer. Signing in with a password still works.
+- **Windows notifications:** The plugin says when it has signed in and imported your library, when games are added or removed, when the connection to Steam is lost and restored, and when you have to sign in again.
+- **Status file:** `status.txt` lists the same messages and a few more in plain English.
+- **Summary after signing in:** The sign-in window shows how many games were found and what is ignored.
+- **Demos and playtests:** Can be imported with a tickbox on the first sign-in page. Off by default.
+- **Settings file:** `settings.ini` holds the options for demos and notifications. See the README.
+- **Skipped items in the log:** Each library import logs how many items of each type were skipped, and why the number differs from Steam's.
+- **macOS:** The same package now runs on macOS without a separate build. Installed and running games are read from Steam's app manifests, because Steam for macOS no longer writes them to its registry file. This part is by mxshooter. The login is kept in the Keychain.
+- **Tests:** They run against a simulated Steam server. The `modules` folder is now part of the repository.
+
+### Fixed for Version 2.2.0-64bit
+
+- **Lost connections:** The plugin logs in again after Steam drops the connection, and repeats imports that were cut off. Before, it reconnected without logging in.
+- **First login on a busy server:** A login step that a server turns away is repeated on the next server instead of timing out.
+- **Signing in again:** Galaxy is told when Steam rejects the saved login, and a new sign-in replaces the old session.
+- **Libraries stuck on "not ready":** Packages and apps that Steam won't describe no longer hold up the import for 90 seconds. One unreadable item no longer breaks the rest.
+- **Reload after every purchase:** Only new and changed packages are requested. Everything is refreshed every 30 days.
+- **Family Sharing:** A newly borrowed game is no longer added as an owned game.
+- **Late requests:** Play times, collections and achievement retries are sent at once. On a quiet connection they waited up to 10 seconds.
+- **Collections:** An import no longer hangs forever when Steam doesn't answer.
+- **Cache saves:** The 5-second pause between saves works. Before, the cache could be saved every second.
+
+### Changed for Version 2.2.0-64bit
+
+- **Achievements appear per game** instead of after the whole batch. An import only gives up when nothing arrives for 5 minutes.
+- **Only games played since the last sync** have their achievements requested again. Every game is checked at least once every two weeks.
+- **DLCs are not queried for achievements,** because Steam keeps those in the main game.
+- **Faster library import:** No more pause for every license, and only the needed fields of Steam's app data are read.
+- **Safer saved login:** Windows' own encryption (DPAPI) protects it. The key is no longer stored next to it.
+- **Private logs:** Names and IDs of friends, the machine ID and the full game list are no longer logged.
+- **Fewer libraries:** Removed `aiohttp`, `aiohappyeyeballs`, `aiosignal`, `attrs`, `frozenlist`, `multidict`, `propcache`, `yarl`, `idna`, `dataclasses_json`, `marshmallow`, `typing_inspect`, `mypy_extensions`, `typing_extensions`, `packaging`, `rsa`, `pyasn1`, `cryptography`, `cffi` and `pycparser`.
+- **Current `websockets` interface** instead of the deprecated `legacy` one.
+- **Less code:** Removed code that nothing used, including about 1,600 Steam message codes.
+
+---
+
 ## Version 2.1.12-64bit
 
 ### Added for Version 2.1.12-64bit

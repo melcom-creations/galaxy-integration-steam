@@ -1,0 +1,31 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub has few Macs, and cancels a job that gets none within 15 minutes. So use one only when started by hand.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest", "macos-latest"]' || '["windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -S -W default -m unittest discover -v -t . -s tests
+      - run: python build.py
+      - if: matrix.os == 'windows-latest' # the archive is the same on both
+        uses: actions/upload-artifact@v4
+        with:
+          name: galaxy-steam-plugin
+          path: build/*.zip

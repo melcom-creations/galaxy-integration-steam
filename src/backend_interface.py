@@ -1,5 +1,5 @@
 import abc
-from typing import Callable, Set, Union, Optional
+from typing import Set, Union, Optional
 from functools import partial
 
 from galaxy.api.consts import Feature
@@ -52,14 +52,7 @@ class BackendInterface(abc.ABC):
         if feature and feature not in self.features():
             raise NotImplementedError(f"{feature} is not implemented in {self.__class__.__name__}")
 
-        if self._is_plugin_public_attr(name):
-            return self._getattr_inherited_from_plugin(name)
+        if not name.startswith("_") and hasattr(Plugin, name):
+            return partial(getattr(Plugin, name), self)
 
         raise AttributeError(name)
-
-    @staticmethod
-    def _is_plugin_public_attr(name: str):
-        return not name.startswith("_") and hasattr(Plugin, name)
-
-    def _getattr_inherited_from_plugin(self, name: str):
-        return partial(getattr(Plugin, name), self)
