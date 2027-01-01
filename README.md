@@ -68,6 +68,8 @@ For the first synchronization after installing or updating the plugin:
 
 Achievement and game-time imports run in the background. Large libraries can take several minutes to finish even after Galaxy accepts the synchronization request. Missing or unsuccessful Steam achievement responses are retried automatically, with up to three attempts per AppID. If those attempts fail, previously confirmed results from the current session are retained; games without confirmed data report an import timeout and can be retried with another synchronization.
 
+When Steam returns both an empty achievement list and an empty set of definitions for a DLC, the plugin skips repeat lookups for that DLC for up to six hours within the same session. Restarting Galaxy clears this temporary cache. DLCs with achievement definitions are checked on every sync, even if you have not unlocked any of their achievements.
+
 ## ⚠️ Known Limitations
 
 ### 🏆 Achievement Metadata Depends on GOG Galaxy Servers

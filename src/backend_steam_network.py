@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import ssl
-from contextlib import suppress
 from typing import Callable, List, Any, Dict, Union, cast, Optional
 from urllib import parse
 from pprint import pformat
@@ -133,6 +132,8 @@ class SteamNetworkBackend(BackendInterface):
             local_machine_cache,
         )
 
+        self._steam_run_task: Optional[Task[None]] = None
+        self._auth_lock = asyncio.Lock()
         self._update_owned_games_task : Task[None] = asyncio.create_task(asyncio.sleep(0))
         self._owned_games_parsed : bool = False
         self._dlc_ids_by_parent: Dict[str, List[str]] = {}
@@ -156,16 +157,20 @@ class SteamNetworkBackend(BackendInterface):
         self._persistent_storage_state.modified = True
 
     async def shutdown(self):
-        await self._websocket_client.close()
-        await self._websocket_client.wait_closed()
+        self._update_owned_games_task.cancel()
+        try:
+            await self._stop_steam_session()
+        finally:
+            await asyncio.gather(self._update_owned_games_task, return_exceptions=True)
 
-        await self._cancel_task(self._update_owned_games_task)
-        await self._cancel_task(self._steam_run_task)
-
-    async def _cancel_task(self, task):
-        with suppress(asyncio.CancelledError):
-            task.cancel()
-            await task
+    async def _stop_steam_session(self):
+        task = self._steam_run_task
+        if task is None:
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await self._websocket_client.reset_session()
+        self._steam_run_task = None
 
     # periodic tasks
 
@@ -358,10 +363,13 @@ class SteamNetworkBackend(BackendInterface):
             raise UnknownBackendResponse()
 
     async def authenticate(self, stored_credentials=None):
-        self._steam_run_task = asyncio.create_task(self._websocket_client.run())
-        if stored_credentials is None:
-            return next_step_response_simple(DisplayUriHelper.LOGIN)
-        else:
+        async with self._auth_lock:
+            # A completed login no longer consumes authentication messages. A new
+            # login needs its own queues and must never share a socket reader.
+            await self._stop_steam_session()
+            self._steam_run_task = asyncio.create_task(self._websocket_client.run())
+            if stored_credentials is None:
+                return next_step_response_simple(DisplayUriHelper.LOGIN)
             return await self._authenticate_with_stored_credentials(stored_credentials)
 
     async def _authenticate_with_stored_credentials(self, stored_credentials) -> Union[NextStep, Authentication]:
@@ -500,13 +508,21 @@ class SteamNetworkBackend(BackendInterface):
             normalize_app_id(game_id)
             for game_id in game_ids
         ))
-        for game_id in achievement_game_ids.copy():
-            achievement_game_ids.extend(self._dlc_ids_by_parent.get(game_id, []))
-        achievement_game_ids = list(dict.fromkeys(achievement_game_ids))
+        # Always honor explicit Galaxy requests, even for an AppID also listed as DLC.
+        requested_ids = set(achievement_game_ids)
+        dlc_ids = dict.fromkeys(
+            dlc_id for game_id in achievement_game_ids
+            for dlc_id in self._dlc_ids_by_parent.get(game_id, [])
+            if dlc_id not in requested_ids
+        )
+        achievement_game_ids.extend(
+            dlc_id for dlc_id in dlc_ids if not self._stats_cache.can_skip_dlc(dlc_id)
+        )
+        queued_dlcs = len(achievement_game_ids) - len(requested_ids)
         logger.info(
-            "Preparing achievements context for %d game(s), including %d DLC app(s)",
-            requested_games_count,
-            len(achievement_game_ids) - len(set(map(normalize_app_id, game_ids))),
+            "Preparing achievements context for %d game(s), including %d DLC app(s) "
+            "(%d recent empty DLC lookups skipped)",
+            requested_games_count, queued_dlcs, len(dlc_ids) - queued_dlcs,
         )
 
         try:

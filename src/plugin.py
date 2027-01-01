@@ -16,7 +16,6 @@ import ssl
 import webbrowser
 import time
 from functools import partial
-from contextlib import suppress
 from typing import List, Optional, NewType, Dict, AsyncGenerator, Any, Callable, Type
 
 import traceback
@@ -145,13 +144,14 @@ class SteamPlugin(Plugin):
     async def shutdown(self):
         self._regmon.close()
         await self._http_client.close()
-        await self._backend.shutdown()
-
-        with suppress(asyncio.CancelledError):
-            self._update_local_games_task.cancel()
-            self._pushing_cache_task.cancel()
-            await self._update_local_games_task
-            await self._pushing_cache_task
+        try:
+            if self.__backend is not None:
+                await self.__backend.shutdown()
+        finally:
+            tasks = (self._update_local_games_task, self._pushing_cache_task)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def get_owned_games(self) -> List[Game]:
         return await self._backend.get_owned_games()
@@ -252,7 +252,7 @@ class SteamPlugin(Plugin):
             self._update_local_games_task = asyncio.create_task(self._update_local_games())
 
         if self._pushing_cache_task.done() and self._persistent_storage_state.modified:
-            self._pushing_cache = asyncio.create_task(self._push_cache())
+            self._pushing_cache_task = asyncio.create_task(self._push_cache())
 
     async def get_local_games(self) -> List[LocalGame]:
         loop = asyncio.get_running_loop()

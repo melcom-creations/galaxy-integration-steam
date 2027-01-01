@@ -4,6 +4,20 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.1.13-64bit
+
+### Fixed for Version 2.1.13-64bit
+
+- **Steam sign-in:** Starting a new sign-in now closes the previous Steam connection and clears pending login messages before opening a new session.
+- **Plugin shutdown:** The plugin can shut down before initialization or sign-in completes. It also tracks pending cache updates so they cannot overlap or keep running after shutdown.
+- **Achievement retries:** When Steam reports a delivery failure (`DestJobFailed`), the plugin retries missing requests as soon as the other response is accounted for and the retry delay has elapsed. It keeps completed responses.
+
+### Changed for Version 2.1.13-64bit
+
+- **DLC achievement sync:** If Steam returns no achievement definitions and no player entries for a DLC, the plugin skips repeat lookups for up to six hours in the same session. DLCs with achievement definitions are still checked on every sync.
+
+---
+
 ## Version 2.1.12-64bit
 
 ### Added for Version 2.1.12-64bit
